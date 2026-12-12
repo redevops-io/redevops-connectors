@@ -1,7 +1,7 @@
 # Integration notes: integration/all-2026-12-12 (redevops-connectors)
 
 Built 2026-12-12 from `feat/stripe-qbo-integrations` (96cf8e6; Stripe payout reads + QuickBooks Online), merging, in order,
-`feat/shopify-connector` (1ba89d7), `feat/xero-connector` (6989021), `feat/hubspot-deal-to-cash` (358969d). Local only: nothing pushed, no PR.
+`feat/shopify-connector` (1ba89d7), `feat/xero-connector` (6989021), `feat/hubspot-deal-to-cash` (358969d).
 The `feat/provider-policy` and `feat/governed-mcp-bridge` workstreams have no connectors-repo branch.
 
 ## Conflicts and resolutions
