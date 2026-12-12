@@ -32,6 +32,7 @@ covers that case so WhatsApp reuses this module rather than a bespoke path.
 """
 from __future__ import annotations
 
+import dataclasses
 import html
 import ipaddress
 import secrets
@@ -90,6 +91,10 @@ class InMemoryCredentialBroker(CredentialBroker):
         material = {"access_token": grant.access_token, "api_key": grant.access_token}
         if grant.refresh_token:
             material["refresh_token"] = grant.refresh_token
+        if grant.expires_at:
+            material["expires_at"] = str(grant.expires_at)       # lets a rotating-token adapter know when to refresh
+        if grant.account_ref:
+            material["account_ref"] = grant.account_ref          # e.g. the QuickBooks realm id
         self.resolver.put(ref, material)
         return ref
 
@@ -119,6 +124,7 @@ def _make_handler(path: str, box: Dict[str, str], provider: str):
                 return
             box["code"] = q.get("code", [""])[0]
             box["state"] = q.get("state", [""])[0]
+            box["realm_id"] = q.get("realmId", [""])[0][:32]    # QuickBooks names the company on the redirect
             if box["code"]:
                 self._reply(200, _DONE_PAGE % html.escape(provider).encode("utf-8"))
             else:
@@ -191,6 +197,8 @@ class LoopbackConnect:
             raise OAuthError("state mismatch — possible CSRF; connection refused")
 
         grant = self.flow.exchange_code(box["code"])
+        if box.get("realm_id") and not grant.account_ref:
+            grant = dataclasses.replace(grant, account_ref=box["realm_id"])
         ref = self.broker.store(self.flow.config.provider, grant)
         return ConnectResult(provider=self.flow.config.provider, credential_ref=ref,
                              account_ref=grant.account_ref, scopes=grant.scopes)

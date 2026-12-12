@@ -246,12 +246,41 @@ SETUP_GUIDES: Dict[str, ProviderSetupGuide] = {
         provider="stripe", display_name="Stripe", auth_type=AuthType.API_KEY,
         used_for="Find charges and execute approved refunds.",
         setup_url="https://dashboard.stripe.com/apikeys",
-        credential_fields=(_key("STRIPE_API_KEY", label="Secret key (test mode)", example="sk_test_…"),),
+        credential_fields=(_key("STRIPE_API_KEY", label="Secret key (test mode) — or, for payout reconciliation only, a "
+                                                         "restricted read-only key", example="sk_test_… / rk_test_…"),),
         test_mode_available=True,
         account_prerequisites=("Make a test charge to refund (Stripe test cards).",),
-        manual_steps=("Stripe → turn on Test mode.", "Developers → API keys → copy the Secret key (sk_test_…)."),
+        manual_steps=("Stripe → turn on Test mode.", "Developers → API keys → copy the Secret key (sk_test_…).",
+                      "For payout reconciliation (billing.payout.read / billing.balance_transaction.list) create a "
+                      "RESTRICTED key instead: Developers → API keys → Create restricted key → Payouts: Read, "
+                      "Balance: Read, everything else None; use it as STRIPE_API_KEY."),
         smoke_capability="billing.charge.find", safe_write_capability="",  # refunds are Tier 4 — not a "safe" test
         common_errors=(("Key is live-mode", "Use a test-mode key (sk_test_…) for the demo."),),
+    ),
+    "quickbooks": ProviderSetupGuide(
+        provider="quickbooks", display_name="QuickBooks Online", auth_type=AuthType.OAUTH2,
+        used_for="Read invoices, payments, deposits and the ledger; post an approved, balanced payout clearing entry.",
+        setup_url="https://developer.intuit.com/app/developer/dashboard",
+        credential_fields=(
+            _key("QUICKBOOKS_CLIENT_ID", name="client_id", label="Client ID", example="AB…"),
+            _key("QUICKBOOKS_CLIENT_SECRET", name="client_secret", label="Client secret"),
+            CredentialField(name="realm_id", label="Company (realm) id", secret=False, example="9130350000000000",
+                            env_var="QUICKBOOKS_REALM_ID"),
+        ),
+        required_scopes=("com.intuit.quickbooks.accounting",),
+        account_prerequisites=("An Intuit developer account and app; a sandbox company (created for you) for testing.",
+                               "Production use needs Intuit's production-keys questionnaire and a public https redirect URI."),
+        test_mode_available=True,
+        manual_steps=("developer.intuit.com → Dashboard → Create an app → QuickBooks Online and Payments → scope Accounting.",
+                      "Keys & credentials → add the redirect URI (sandbox accepts http://localhost; production needs https).",
+                      "Copy the Development Client ID / Secret; set QUICKBOOKS_ENVIRONMENT=sandbox.",
+                      "Run the Connect flow and approve on Intuit's consent screen; the realm id comes back on the redirect."),
+        smoke_capability="accounting.account.read", safe_write_capability="",   # a ledger entry is never a "safe test"
+        expected_identity_fields=("account_ref (realm id)",),
+        common_errors=(("invalid_grant on refresh", "The refresh token was rotated or expired (100 days unused): re-run Connect."),
+                       ("redirect_uri mismatch", "Add the exact redirect URI under Keys & credentials."),
+                       ("401 after a long idle", "Access tokens last 1 hour; a refresh is automatic if the refresh token is valid.")),
+        docs_url="https://developer.intuit.com/app/developer/qbo/docs/develop/authentication-and-authorization/oauth-2.0",
     ),
     "polar": ProviderSetupGuide(
         provider="polar", display_name="Polar", auth_type=AuthType.API_KEY,

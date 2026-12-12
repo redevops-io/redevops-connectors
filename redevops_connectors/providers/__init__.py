@@ -22,6 +22,7 @@ from .hubspot import HubSpotAdapter
 from .stripe import StripeAdapter
 from .polar import PolarAdapter
 from .apollo import ApolloAdapter
+from .quickbooks import QuickBooksAdapter, QuickBooksOAuthFlow, quickbooks_oauth_config
 
 __all__ = [
     "SlackAdapter", "SLACK_OAUTH",
@@ -37,4 +38,5 @@ __all__ = [
     "StripeAdapter",
     "PolarAdapter",
     "ApolloAdapter",
+    "QuickBooksAdapter", "QuickBooksOAuthFlow", "quickbooks_oauth_config",
 ]
