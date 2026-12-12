@@ -3,9 +3,10 @@
 HubSpot's CRM API authenticates every call with ``Authorization: Bearer <token>`` — the token is either a
 **private-app** token or an **OAuth** access token (30 minutes; refresh with the refresh token); both are used
 identically here. Every call goes through the injected transport with the token resolved at the moment of use, so
-the adapter is tested against SYNTHETIC fixtures with no live portal and no real token. **Nothing in this module has
-been run against a live HubSpot account**: every capability is fixture-verified only (see
-``docs/connectors/hubspot-deal-to-cash.md`` in agentic-os for the live runbook).
+the adapter is tested against SYNTHETIC fixtures with no live portal and no real token. Verified live ONCE, 2026-12-12, on one
+HubSpot developer TEST account (deal search/read, contact/company/pipeline/property reads, deal property update with read-back, task
+create, draft invoice create); everything else, and every customer tenant, is fixture-verified only (see
+``docs/connectors/hubspot-deal-to-cash.md`` and ``hubspot-live-evidence-2026-12-12.md`` in agentic-os).
 
 Capabilities
   existing (tier 2, write)
@@ -671,13 +672,20 @@ def _assoc(to_id: str, type_id: int) -> Dict[str, Any]:
 
 
 def _association_ids(block: Any) -> Tuple[Dict[str, List[str]], bool]:
-    """``{"contacts": {"results": [{"id": "1", "type": …}], "paging": …}}`` → ``({"contacts": ["1"]}, truncated)``."""
+    """``{"contacts": {"results": [{"id": "1", "type": …}], "paging": …}}`` → ``({"contacts": ["1"]}, truncated)``.
+
+    Two shapes seen in a live developer test account (2026-12-12) that the synthetic fixtures did not have: the key for line items
+    comes back as ``"line items"`` (with a space), so keys are normalised to the object-type name (``line_items``); and a record
+    associated under more than one association type (labelled and unlabelled) is listed once per type, so ids are de-duplicated
+    (order kept)."""
     out: Dict[str, List[str]] = {}
     truncated = False
     if isinstance(block, dict):
         for k, v in block.items():
             if isinstance(v, dict):
-                out[str(k)] = [str(x.get("id", "")) for x in v.get("results", []) if isinstance(x, dict)]
+                ids = [str(x.get("id", "")) for x in v.get("results", []) if isinstance(x, dict)]
+                key = str(k).replace(" ", "_")
+                out[key] = list(dict.fromkeys(out.get(key, []) + ids))
                 truncated = truncated or bool(((v.get("paging") or {}).get("next")))
     return out, truncated
 

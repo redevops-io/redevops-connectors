@@ -143,6 +143,22 @@ def test_deal_read_returns_associated_ids_and_line_items(resolver):
     assert "associations=contacts%2Ccompanies%2Cline_items%2Cinvoices" in url
 
 
+def test_deal_read_handles_the_association_shape_seen_in_a_live_test_account(resolver):
+    """Recorded SHAPE (not content) from the developer test account on 2026-12-12: the line-items key is ``"line items"`` (a space)
+    and a company associated under two types is listed twice. The synthetic fixtures had neither."""
+    live_shape = {"id": "501", "properties": {"dealname": "x"}, "associations": {
+        "companies": {"results": [{"id": "901", "type": "deal_to_company"}, {"id": "901", "type": "deal_to_company_unlabeled"}]},
+        "line items": {"results": [{"id": "1001", "type": "deal_to_line_item"}]},
+        "contacts": {"results": [{"id": "801", "type": "deal_to_contact"}]}}}
+    t = (Seq().route("GET", "/crm/v3/objects/deals/501", Response(200, json=live_shape))
+         .route("POST", "/crm/v3/objects/line_items/batch/read", R(200, "line_items_batch.json")))
+    a, _ = adapter(t, resolver)
+    r = a.execute("crm.deal.read", {"deal_id": "501"}, None)
+    assert r.ok
+    assert r.data["associations"] == {"companies": ["901"], "line_items": ["1001"], "contacts": ["801"]}
+    assert t.sent("POST", "/line_items/batch/read"), "line items must be read when the key has a space"
+
+
 def test_deal_read_refuses_an_id_that_is_not_a_hubspot_object_id(resolver):
     t = Seq()
     a, _ = adapter(t, resolver)
