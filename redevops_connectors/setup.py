@@ -310,6 +310,40 @@ SETUP_GUIDES: Dict[str, ProviderSetupGuide] = {
                        ("THROTTLED", "The GraphQL cost bucket is empty: the adapter waits and retries; reduce the polling rate.")),
         docs_url="https://shopify.dev/docs/api/admin-graphql/latest/objects/ShopifyPaymentsAccount",
     ),
+    "xero": ProviderSetupGuide(
+        provider="xero", display_name="Xero", auth_type=AuthType.OAUTH2,
+        used_for="Read invoices, payments, bank transactions and the chart of accounts; post APPROVED reconciliation-ready entries "
+                 "(a payout bank transaction, a payment, a manual journal, a credit note) that a person then confirms in Xero. "
+                 "Xero's API cannot reconcile a bank statement line, so this never does.",
+        setup_url="https://developer.xero.com/app/manage",
+        credential_fields=(
+            _key("XERO_CLIENT_ID", name="client_id", label="Client ID", example="…32 hex chars"),
+            _key("XERO_CLIENT_SECRET", name="client_secret", label="Client secret"),
+            CredentialField(name="tenant_id", label="Organisation (tenant) id", secret=False,
+                            example="7c9d5b56-0c2e-4f6a-9d11-0a0a0a0a0a01", env_var="XERO_TENANT_ID"),
+        ),
+        required_scopes=("offline_access", "accounting.invoices.read", "accounting.payments.read", "accounting.banktransactions.read",
+                         "accounting.manualjournals.read", "accounting.settings.read"),
+        optional_scopes=("accounting.invoices", "accounting.payments", "accounting.banktransactions", "accounting.manualjournals"),
+        account_prerequisites=("A Xero developer account and an app (authorization code flow).",
+                               "Xero must approve the app's use case (Developer Terms cl. 8); do not mention Xero in promotion without "
+                               "its written agreement (cl. 10).",
+                               "Six ordinary (non-system, non-bank) accounts for the payout entry plus the bank account's AccountID.",
+                               "The Demo Company is free with any Xero login and is the place to test."),
+        test_mode_available=True,
+        manual_steps=("developer.xero.com → My Apps → New app → Auth code flow; add the redirect URI (http://localhost:<port>/callback).",
+                      "Copy the client id and secret into the secret broker (never into a file in a repository).",
+                      "Run the Connect flow, tick the organisation(s) on Xero's consent screen; the tenant id comes from /connections.",
+                      "Switch to the Demo Company before any write; every write needs an approval that covers its exact content.",
+                      "Reconciliation itself is done by a person in Xero (Accounting > Bank accounts > Reconcile > Find & Match)."),
+        smoke_capability="accounting.account.read", safe_write_capability="",   # a ledger entry is never a "safe test"
+        expected_identity_fields=("account_ref (tenant id)",),
+        common_errors=(("invalid_grant on refresh", "The refresh token was rotated away or unused too long: re-run Connect."),
+                       ("403 on an API call", "The app lacks a scope, or the tenant id is not one the user authorised."),
+                       ("429 rate limit", "60 calls/min and 1,000 (free) or 5,000 (paid) calls/day per organisation: wait Retry-After; a daily limit resets later."),
+                       ("account mapping refused", "The role accounts must be ACTIVE, non-system, non-bank accounts (the bank account must be a BANK account).")),
+        docs_url="https://developer.xero.com/documentation/guides/oauth2/auth-flow",
+    ),
     "polar": ProviderSetupGuide(
         provider="polar", display_name="Polar", auth_type=AuthType.API_KEY,
         used_for="Billing / merchant-of-record — find orders and issue refunds.",

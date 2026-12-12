@@ -24,6 +24,7 @@ from .polar import PolarAdapter
 from .apollo import ApolloAdapter
 from .quickbooks import QuickBooksAdapter, QuickBooksOAuthFlow, quickbooks_oauth_config
 from .shopify import SHOPIFY_SCOPES, ShopifyAdapter, ShopifyOAuthFlow, shopify_oauth_config, verify_callback as verify_shopify_callback
+from .xero import XeroAdapter, XeroOAuthFlow, XeroResolverTokenStore, list_tenants, xero_oauth_config
 
 __all__ = [
     "SlackAdapter", "SLACK_OAUTH",
@@ -41,4 +42,5 @@ __all__ = [
     "ApolloAdapter",
     "QuickBooksAdapter", "QuickBooksOAuthFlow", "quickbooks_oauth_config",
     "ShopifyAdapter", "ShopifyOAuthFlow", "SHOPIFY_SCOPES", "shopify_oauth_config", "verify_shopify_callback",
+    "XeroAdapter", "XeroOAuthFlow", "XeroResolverTokenStore", "list_tenants", "xero_oauth_config",
 ]

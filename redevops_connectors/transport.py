@@ -24,6 +24,9 @@ class Response:
     status: int
     text: str = ""
     json: Optional[dict] = None
+    #: Response headers, names lower-cased. Empty when the transport did not capture them (every fake that predates this field).
+    #: Providers with header-borne rate-limit signals (``Retry-After``, ``X-MinLimit-Remaining``) read it.
+    headers: Mapping[str, str] = field(default_factory=dict)
 
 
 class Transport(Protocol):
@@ -155,6 +158,7 @@ class UrllibTransport:
             with _OPENER.open(req, timeout=timeout) as fh:
                 raw = _read_text(fh)
                 status = fh.status
+                hdrs = {k.lower(): v for k, v in fh.headers.items()}
         except urllib.error.HTTPError as e:  # 4xx/5xx carry a body
             if e.code in (301, 302, 303, 307, 308):
                 raise RedirectNotFollowed(e.code, e.headers.get("Location", "") if e.headers else "") from None
@@ -163,6 +167,7 @@ class UrllibTransport:
             except _TooLarge:
                 raw = ""
             status = e.code
+            hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
         except _TooLarge:
             return Response(status=NO_RESPONSE_STATUS, text=f"transport failure: the response is larger than {MAX_RESPONSE_BYTES} bytes")
         except TimeoutError:
@@ -179,4 +184,4 @@ class UrllibTransport:
             parsed = obj if isinstance(obj, dict) else None
         except ValueError:
             parsed = None
-        return Response(status=status, text=raw, json=parsed)
+        return Response(status=status, text=raw, json=parsed, headers=hdrs)
