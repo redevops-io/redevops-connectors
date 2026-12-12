@@ -12,6 +12,7 @@
 
 - The `IntegrationAdapter` contract, `BaseAdapter`, `FakeTransport` / `UrllibTransport`, `OAuthFlow`, `CredentialRef` / `SecretResolver`, and `run_conformance()`.
 - 14 provider adapters, exercised against canned fixtures in `fixtures/`: Gmail, Google Calendar, HubSpot, Stripe, Polar, Slack, WhatsApp Cloud API, WhatsApp (WAHA), Klaviyo, Postiz, Ayrshare, Blotato, Apollo, Web.
+- A 15th, **Shopify (read-only payouts)**, exercised against synthetic fixtures in `fixtures/shopify/` only. It has never run against Shopify, and its payout capabilities cannot be exercised on a development store; see agentic-os `docs/SHOPIFY_PAYOUTS_INTEGRATION.md`.
 
 ## Not supported / not established
 

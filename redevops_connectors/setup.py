@@ -253,6 +253,34 @@ SETUP_GUIDES: Dict[str, ProviderSetupGuide] = {
         smoke_capability="billing.charge.find", safe_write_capability="",  # refunds are Tier 4 — not a "safe" test
         common_errors=(("Key is live-mode", "Use a test-mode key (sk_test_…) for the demo."),),
     ),
+    "shopify": ProviderSetupGuide(
+        provider="shopify", display_name="Shopify (Payments, read-only)", auth_type=AuthType.OAUTH2,
+        used_for="Read payouts and their balance transactions (charges, fees, refunds, disputes) to reconcile a storefront payout "
+                 "against the processor and the ledger. Read-only: nothing here can refund, cancel, edit or delete.",
+        setup_url="https://shopify.dev/docs/apps/build/authentication-authorization",
+        credential_fields=(_key("SHOPIFY_ACCESS_TOKEN", name="access_token", label="Admin API access token", example="shpat_…"),
+                           CredentialField(name="shop", label="Shop domain", secret=False, env_var="SHOPIFY_SHOP",
+                                           example="your-store.myshopify.com")),
+        required_scopes=("read_shopify_payments_payouts", "read_shopify_payments_accounts"),
+        optional_scopes=("read_shopify_payments_disputes",),
+        account_prerequisites=(
+            "The shop must have Shopify Payments activated with real, live transactions: payouts are generated only for live "
+            "Shopify Payments transactions and cannot exist on a development store or in test mode.",
+            "The staff member who authorises the app needs the view_payouts permission.",
+            "Single-merchant use: a custom app for that merchant (created in the Dev Dashboard, custom distribution) needs no "
+            "App Store review; serving several merchants needs a public app and Shopify's review.",
+        ),
+        test_mode_available=False,
+        manual_steps=("Create the app in the Shopify Dev Dashboard and request ONLY the read scopes above (no orders, no customers).",
+                      "Install it on the merchant's shop (authorization code grant, or custom distribution install link).",
+                      "Store the Admin API access token and the shop domain; never paste them into a chat or a commit."),
+        smoke_capability="billing.payout.read", safe_write_capability="",
+        expected_identity_fields=("account_ref (shop domain)",),
+        common_errors=(("ACCESS_DENIED on shopifyPaymentsAccount", "The payments scopes were not granted: re-authorise the app."),
+                       ("no Shopify Payments account", "A development store (or a shop on another gateway) has none; use a merchant store."),
+                       ("THROTTLED", "The GraphQL cost bucket is empty: the adapter waits and retries; reduce the polling rate.")),
+        docs_url="https://shopify.dev/docs/api/admin-graphql/latest/objects/ShopifyPaymentsAccount",
+    ),
     "polar": ProviderSetupGuide(
         provider="polar", display_name="Polar", auth_type=AuthType.API_KEY,
         used_for="Billing / merchant-of-record — find orders and issue refunds.",

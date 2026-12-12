@@ -119,6 +119,7 @@ redevops_connectors/
     hubspot.py     CRM contacts/companies/deals (OAuth2)
     stripe.py      billing / refunds (API key)
     polar.py       merchant-of-record billing / refunds (API key + organization_id)
+    shopify.py     READ-ONLY Shopify Payments payouts / balance transactions / disputes (per-shop OAuth or custom-app token)
     slack.py       chat + approvals (OAuth2 v2)
     whatsapp.py    WhatsApp Business — Meta official Cloud API (token + phone_number_id)
     whatsapp_waha.py  WhatsApp via WAHA — self-hosted HTTP gateway, multi-number (base_url + key)
@@ -149,6 +150,7 @@ OAuth2 or a private API key; the SDK handles both.
 - **HubSpot** (OAuth2) — CRM. Contacts/companies/deals lookup + upsert; the CRM system of record in the demo.
 - **Stripe** (API key) — billing. Charge/customer lookup and **refunds** (tier 3) — governed, envelope-required.
 - **Polar** (API key + non-secret `organization_id`) — merchant-of-record billing; charge lookup and refunds (tier 3).
+- **Shopify** (per-shop access token + non-secret `shop`) — **read-only** payout and balance-transaction detail for reconciliation (tier 1, no write capability; read scopes only). Contract-tested against synthetic fixtures; **not live-verified**, and its payout paths cannot be on a development store (Shopify generates payouts only for live Shopify Payments transactions).
 
 **Messaging & email**
 

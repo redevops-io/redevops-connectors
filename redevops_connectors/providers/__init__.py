@@ -22,6 +22,7 @@ from .hubspot import HubSpotAdapter
 from .stripe import StripeAdapter
 from .polar import PolarAdapter
 from .apollo import ApolloAdapter
+from .shopify import SHOPIFY_SCOPES, ShopifyAdapter, ShopifyOAuthFlow, shopify_oauth_config, verify_callback as verify_shopify_callback
 
 __all__ = [
     "SlackAdapter", "SLACK_OAUTH",
@@ -37,4 +38,5 @@ __all__ = [
     "StripeAdapter",
     "PolarAdapter",
     "ApolloAdapter",
+    "ShopifyAdapter", "ShopifyOAuthFlow", "SHOPIFY_SCOPES", "shopify_oauth_config", "verify_shopify_callback",
 ]
