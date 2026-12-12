@@ -8,3 +8,8 @@ description = "tests/test_hubspot_adapter.py holds an EXPIRED free-trial HubSpot
 paths = [
   '''tests/test_hubspot_adapter\.py''',
 ]
+# Synthetic placeholders in fixtures (not credentials): a fake restricted-key shape and a fake HubSpot token shape.
+regexes = [
+  '''rk_test_FIXTURE_KEY_0001''',
+  '''pat-na1-synthetic-deal-to-cash-secret''',
+]
