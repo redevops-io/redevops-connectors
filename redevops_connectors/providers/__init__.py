@@ -23,6 +23,7 @@ from .stripe import StripeAdapter
 from .polar import PolarAdapter
 from .apollo import ApolloAdapter
 from .quickbooks import QuickBooksAdapter, QuickBooksOAuthFlow, quickbooks_oauth_config
+from .xero import XeroAdapter, XeroOAuthFlow, XeroResolverTokenStore, list_tenants, xero_oauth_config
 
 __all__ = [
     "SlackAdapter", "SLACK_OAUTH",
@@ -39,4 +40,5 @@ __all__ = [
     "PolarAdapter",
     "ApolloAdapter",
     "QuickBooksAdapter", "QuickBooksOAuthFlow", "quickbooks_oauth_config",
+    "XeroAdapter", "XeroOAuthFlow", "XeroResolverTokenStore", "list_tenants", "xero_oauth_config",
 ]
