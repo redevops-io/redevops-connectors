@@ -162,8 +162,8 @@ def test_contact_and_company_batch_read(resolver):
     t = (Seq().route("POST", "/crm/v3/objects/contacts/batch/read", R(200, "contacts_batch.json"))
          .route("POST", "/crm/v3/objects/companies/batch/read", R(200, "companies_batch.json")))
     a, _ = adapter(t, resolver)
-    c = a.execute("crm.contact.read", {"contact_ids": ["801", "802"]}, None)
-    assert c.ok and c.data["results"][0]["properties"]["email"] == "dana@northwind.example" and c.data["missing"] == ["802"]
+    c = a.execute("crm.contact.read", {"contact_ids": ["801", "999"]}, None)
+    assert c.ok and c.data["results"][0]["properties"]["email"] == "dana@northwind.example" and c.data["missing"] == ["999"]
     assert a.execute("crm.company.read", {"company_ids": ["901"]}, None).data["results"][0]["properties"]["domain"] == "northwind.example"
 
 

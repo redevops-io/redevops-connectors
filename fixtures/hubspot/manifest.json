@@ -12,6 +12,8 @@
     "deal_501_patched.json",
     "deal_501_read.json",
     "deal_501_read_after_update.json",
+    "deal_502_read.json",
+    "deal_503_read.json",
     "deal_invoices_assoc.json",
     "deal_invoices_assoc_empty.json",
     "deal_notes_assoc_empty.json",
