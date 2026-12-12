@@ -1,0 +1,15 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "8001",
+      "properties": {
+        "hs_initial_amount": "12500.00",
+        "hs_latest_status": "succeeded",
+        "hs_refunds_amount": "0.00",
+        "hs_processor_type": "HubSpot Payments",
+        "hs_initiated_date": "2026-10-20T00:00:00.000Z"
+      }
+    }
+  ]
+}

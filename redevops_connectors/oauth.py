@@ -120,14 +120,20 @@ class OAuthFlow:
         except (TypeError, ValueError):
             expires_in = 0.0
         scope = data.get("scope", "")
-        scopes = tuple(scope.split()) if isinstance(scope, str) and scope else self.config.scopes
+        granted = data.get("scopes")              # HubSpot answers with a list under "scopes" (not a "scope" string)
+        if isinstance(scope, str) and scope:
+            scopes = tuple(scope.split())
+        elif isinstance(granted, list) and granted:
+            scopes = tuple(str(x) for x in granted)
+        else:
+            scopes = self.config.scopes
         return TokenGrant(
             access_token=str(data.get("access_token", "")),
             refresh_token=str(data.get("refresh_token", "")),
             scopes=scopes,
             expires_at=(base + expires_in) if expires_in > 0 else 0.0,
             account_ref=str(data.get("team", {}).get("id", "") if isinstance(data.get("team"), dict)
-                            else data.get("account_id", "")),
+                            else data.get("account_id", "") or data.get("hub_id", "")),
         )
 
 

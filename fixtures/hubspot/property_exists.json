@@ -1,0 +1,7 @@
+{
+  "name": "redevops_payment_status",
+  "label": "ReDevOps payment status",
+  "type": "string",
+  "fieldType": "text",
+  "groupName": "dealinformation"
+}

@@ -1,0 +1,6 @@
+{
+  "status": "error",
+  "message": "Authentication credentials not found. This API supports OAuth 2.0 authentication.",
+  "correlationId": "c0ffee00-0000-4000-8000-000000000003",
+  "category": "INVALID_AUTHENTICATION"
+}

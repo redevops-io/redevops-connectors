@@ -12,6 +12,7 @@
 
 - The `IntegrationAdapter` contract, `BaseAdapter`, `FakeTransport` / `UrllibTransport`, `OAuthFlow`, `CredentialRef` / `SecretResolver`, and `run_conformance()`.
 - 14 provider adapters, exercised against canned fixtures in `fixtures/`: Gmail, Google Calendar, HubSpot, Stripe, Polar, Slack, WhatsApp Cloud API, WhatsApp (WAHA), Klaviyo, Postiz, Ayrshare, Blotato, Apollo, Web.
+- HubSpot deal-to-cash surface (deals, line items, invoices + payments, pipelines, deal-property update, task, draft invoice; idempotent writes, read-back by typed reference, 429 backoff): FIXTURE-VERIFIED against synthetic fixtures (`fixtures/hubspot/manifest.json`); never run against a HubSpot account, developer test account included.
 
 ## Not supported / not established
 

@@ -1,0 +1,25 @@
+{
+  "id": "9001",
+  "properties": {
+    "hs_task_subject": "Create the invoice for Contoso Annual",
+    "hs_task_status": "NOT_STARTED",
+    "hs_task_body": "Won on 2026-11-02, no invoice found.\n\n[rdo:KEY-A]",
+    "hs_timestamp": "2026-12-14T00:00:00.000Z",
+    "hs_task_type": "TODO",
+    "hs_task_priority": "HIGH",
+    "hs_object_id": "9001"
+  },
+  "createdAt": "2026-10-01T00:00:00.000Z",
+  "updatedAt": "2026-10-01T00:00:00.000Z",
+  "archived": false,
+  "associations": {
+    "deals": {
+      "results": [
+        {
+          "id": "502",
+          "type": "task_to_deal"
+        }
+      ]
+    }
+  }
+}

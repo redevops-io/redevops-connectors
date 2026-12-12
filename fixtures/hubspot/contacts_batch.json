@@ -1,0 +1,14 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "801",
+      "properties": {
+        "email": "dana@northwind.example",
+        "firstname": "Dana",
+        "lastname": "Whitfield",
+        "company": "Northwind Demo"
+      }
+    }
+  ]
+}

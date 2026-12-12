@@ -1,0 +1,14 @@
+{
+  "results": [
+    {
+      "toObjectId": 7001,
+      "associationTypes": [
+        {
+          "category": "HUBSPOT_DEFINED",
+          "typeId": 176,
+          "label": null
+        }
+      ]
+    }
+  ]
+}
