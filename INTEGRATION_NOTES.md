@@ -19,3 +19,8 @@ The `feat/provider-policy` and `feat/governed-mcp-bridge` workstreams have no co
 - `STATUS.md` still says "14 provider adapters ... A 15th, Shopify"; with QuickBooks, Xero and the HubSpot deal-to-cash surface the count is stale. Not corrected here (a docs decision).
 - Xero's `XeroAdapter` reads `resp.headers` itself (xero.py, in its request helper), written against the Stripe/QBO `Response.headers` field; it works with the merged field.
 - `providers/__init__.py` exports differ in style per provider (Shopify exports `verify_shopify_callback`, an alias; Xero exports `list_tenants`, a generic name); not changed.
+
+## Verification
+
+`python -m pytest tests` (Python 3.12.16, stdlib-only package, run with the agentic-os test venv): 634 passed, 0 failed. No live provider was contacted.
+Pinned core files (`quickbooks_core.py`, `stripe_balance_core.py`, `shopify_payments_core.py`, `xero_core.py`) are byte-identical to the agentic-os integration worktree and match its `CORE_SHA256` files.
