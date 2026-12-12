@@ -96,11 +96,14 @@ DEAL_PROPERTIES: Tuple[str, ...] = (
     "dealname", "amount", "closedate", "dealstage", "pipeline", "hs_is_closed_won", "hs_is_closed",
     "deal_currency_code", "hubspot_owner_id", "createdate", "hs_lastmodifieddate",
     "redevops_payment_status", "redevops_invoice_ref", "redevops_exception")
-#: Invoice amount properties are NOT listed in the official invoices guide (it names status, currency, dates and says amounts
-#: come from line items), so these names are UNVERIFIED defaults: list the real ones with ``GET /crm/v3/properties/invoices``
-#: in the test account and pass them as ``properties``.
+#: Invoice amount properties are not listed in the official invoices guide. These names were read from the property schema of a developer
+#: test account and the values observed on draft, open, partly paid, paid and overdue invoices there (2026-12-12; see the runbook):
+#: ``hs_amount_billed`` (total), ``hs_balance_due`` (outstanding), ``hs_amount_paid`` (calculated), ``hs_invoice_status_details``
+#: (``partially_paid`` ...). Traps seen there: ``hs_payment_status`` stayed EMPTY on unpaid, partly paid and paid invoices (do not rely on
+#: it); ``hs_days_overdue`` is a DATE (the due date) once overdue, not a count of days; a fresh draft has no ``hs_amount_billed`` yet.
 INVOICE_PROPERTIES: Tuple[str, ...] = (
-    "hs_invoice_status", "hs_currency", "hs_invoice_date", "hs_due_date", "hs_number", "hs_amount_billed", "hs_balance_due")
+    "hs_invoice_status", "hs_currency", "hs_invoice_date", "hs_due_date", "hs_number", "hs_amount_billed", "hs_balance_due",
+    "hs_amount_paid", "hs_invoice_status_details")
 PAYMENT_PROPERTIES: Tuple[str, ...] = (
     "hs_initial_amount", "hs_latest_status", "hs_refunds_amount", "hs_processor_type", "hs_initiated_date")
 CONTACT_PROPERTIES: Tuple[str, ...] = ("email", "firstname", "lastname", "phone", "company")
@@ -109,8 +112,9 @@ LINE_ITEM_PROPERTIES: Tuple[str, ...] = ("name", "quantity", "price", "amount", 
 ASSOCIATED_TYPES: Tuple[str, ...] = ("contacts", "companies", "line_items", "invoices")
 _BATCH = 100
 
-#: Search API: 5 requests per second per account.
+#: Search API: 5 requests per second per account, and at most 10 000 results for any one query (paging past it is rejected).
 SEARCH_MIN_INTERVAL_S = 0.21
+SEARCH_RESULT_CAP = 10_000
 
 
 def hubspot_oauth_config(*, client_id: str, client_secret_ref: str, redirect_uri: str,
@@ -209,7 +213,7 @@ class HubSpotAdapter(BaseAdapter):
                 props.setdefault(k, v)
         r = self._call("POST", "/crm/v3/objects/contacts", body={"properties": props})
         if r.error:
-            return self._fail(capability, r)
+            return self._fail(capability, r, wrote=True)
         if r.status in (200, 201):
             return ProviderResult(ok=True, capability=capability.name,
                                   provider_object_id=str(r.data.get("id", "")),
@@ -218,7 +222,7 @@ class HubSpotAdapter(BaseAdapter):
             dup = _duplicate_id(r.data)
             if dup:
                 return ProviderResult(ok=True, capability=capability.name, provider_object_id=dup)
-        return self._fail(capability, r)
+        return self._fail(capability, r, wrote=True)
 
     def _note_create(self, capability: Capability, request: Dict[str, Any]) -> ProviderResult:
         props = dict(request.get("properties") or {})
@@ -251,13 +255,13 @@ class HubSpotAdapter(BaseAdapter):
             body["associations"] = assoc
         r = self._call("POST", "/crm/v3/objects/notes", body=body)
         if r.error:
-            return self._fail(capability, r)
+            return self._fail(capability, r, wrote=True)
         if r.status in (200, 201):
             new_id = str(r.data.get("id", ""))
             typed = f"notes/{new_id}" if (key or deal_id) and new_id else new_id
             return ProviderResult(ok=True, capability=capability.name, provider_object_id=typed,
                                   data={"properties": r.data.get("properties", {}), "object_type": "note"})
-        return self._fail(capability, r)
+        return self._fail(capability, r, wrote=True)
 
     # ── reads ─────────────────────────────────────────────────────────────────
     def _deal_search(self, capability: Capability, request: Dict[str, Any]) -> ProviderResult:
@@ -292,11 +296,13 @@ class HubSpotAdapter(BaseAdapter):
             after = (((r.data.get("paging") or {}).get("next")) or {}).get("after")
             if not after:
                 break
-            if len(deals) >= 10_000:             # the Search API stops at 10 000 results per query
+            if len(deals) >= SEARCH_RESULT_CAP:     # the Search API stops at 10 000 results per query: asking for more is a 400
                 truncated = True
                 break
         else:
             truncated = bool(after)
+        if not truncated and isinstance(total, int) and total > len(deals):
+            truncated = True                        # the query matches more than was returned (the cap, or the page budget): never report it as complete
         return ProviderResult(ok=True, capability=capability.name,
                               data={"object_type": "deal_search", "deals": deals, "pages": pages, "total": total,
                                     "truncated": truncated})
@@ -428,11 +434,11 @@ class HubSpotAdapter(BaseAdapter):
         r = self._call("PATCH", f"/crm/v3/objects/deals/{path_segment(deal_id)}",
                        body={"properties": {k: str(v) for k, v in props.items()}})
         if r.error:
-            return self._fail(capability, r)
+            return self._fail(capability, r, wrote=True)
         if r.status == 200 and str(r.data.get("id", "")) == deal_id:
             return ProviderResult(ok=True, capability=capability.name, provider_object_id=f"deals/{deal_id}",
                                   data={"object_type": "deal", "id": deal_id, "properties": r.data.get("properties", {})})
-        return self._fail(capability, r)
+        return self._fail(capability, r, wrote=True)
 
     def _task_create(self, capability: Capability, request: Dict[str, Any]) -> ProviderResult:
         deal_id = str(request.get("deal_id") or "")
@@ -463,12 +469,12 @@ class HubSpotAdapter(BaseAdapter):
         r = self._call("POST", "/crm/v3/objects/tasks",
                        body={"properties": props, "associations": [_assoc(deal_id, TASK_TO_DEAL_TYPE_ID)]})
         if r.error:
-            return self._fail(capability, r)
+            return self._fail(capability, r, wrote=True)
         if r.status in (200, 201) and r.data.get("id"):
             return ProviderResult(ok=True, capability=capability.name, provider_object_id=f"tasks/{r.data['id']}",
                                   data={"object_type": "task", "id": str(r.data["id"]),
                                         "properties": r.data.get("properties", {})})
-        return self._fail(capability, r)
+        return self._fail(capability, r, wrote=True)
 
     def _invoice_draft_create(self, capability: Capability, request: Dict[str, Any]) -> ProviderResult:
         deal_id = str(request.get("deal_id") or "")
@@ -498,14 +504,53 @@ class HubSpotAdapter(BaseAdapter):
         r = self._call("POST", "/crm/v3/objects/invoices",
                        body={"properties": {"hs_currency": currency}, "associations": assoc})
         if r.error:
-            return self._fail(capability, r)
+            return self._fail(capability, r, wrote=True)
         if r.status in (200, 201) and r.data.get("id"):
             return ProviderResult(ok=True, capability=capability.name, provider_object_id=f"invoices/{r.data['id']}",
                                   data={"object_type": "invoice", "id": str(r.data["id"]),
                                         "properties": r.data.get("properties", {})})
-        return self._fail(capability, r)
+        return self._fail(capability, r, wrote=True)
 
-    # ── observe: read an object back by its (typed) id — the independent re-read ──
+    # ── locate + observe: recovery lookup, and the independent re-read by (typed) id ──
+    def locate(self, capability: str, request: Mapping[str, Any]) -> Observation:
+        """Read-only recovery lookup: did the write ``capability(request)`` already happen? Used after an UNCERTAIN outcome (the request
+        was sent and no usable answer came back, or the caller restarted), so a write that may exist is looked up instead of repeated.
+
+        Returns an :class:`Observation` whose ``data["authoritative"]`` says whether the lookup COMPLETED. ``found=True`` carries the
+        object as :meth:`observe` reads it (``resource_ref`` is the typed reference). ``found=False`` with ``authoritative=True`` means
+        the lookup finished and the object is not there; ``authoritative=False`` (``data["error"]``) means it could not be told. Never
+        writes. A property update has no marker to look for: the caller compares the deal itself (it holds the proposal)."""
+        def unknown(why: str) -> Observation:
+            return Observation(resource_ref="", data={"authoritative": False, "error": why}, found=False)
+        deal_id = str(request.get("deal_id") or "")
+        if capability in ("crm.task.create", "crm.note.create"):
+            key = str(request.get("idempotency_key") or "")
+            if not (_ID.match(deal_id) and key):
+                return unknown("locate needs deal_id and idempotency_key")
+            otype, prop = ("tasks", "hs_task_body") if capability == "crm.task.create" else ("notes", "hs_note_body")
+            found = self._find_marked(deal_id, otype, prop, key)
+        elif capability == "commerce.invoice.draft.create":
+            if not _ID.match(deal_id):
+                return unknown("locate needs deal_id")
+            ids = self._associated_ids("deals", deal_id, "invoices")
+            if isinstance(ids, _Reply):
+                return unknown(self._why(ids))
+            found = ""
+            if ids:
+                inv = self._batch_post("invoices", ids, ("hs_invoice_status",))
+                if isinstance(inv, _Reply):
+                    return unknown(self._why(inv))
+                live = [i for i in inv if str((i["properties"] or {}).get("hs_invoice_status", "")).lower() != "voided"]
+                found = f"invoices/{live[0]['id']}" if live else ""
+        else:
+            return unknown(f"locate is not supported for {capability}")
+        if isinstance(found, ProviderResult):
+            return unknown(found.error)
+        if not found:
+            return Observation(resource_ref="", data={"authoritative": True}, found=False)
+        obs = self.observe(found)
+        return Observation(resource_ref=found, data={**dict(obs.data), "authoritative": True}, found=obs.found)
+
     def observe(self, resource_ref: str) -> Observation:
         if not resource_ref:
             return Observation(resource_ref=resource_ref, found=False)
@@ -558,11 +603,17 @@ class HubSpotAdapter(BaseAdapter):
             msg = f"rate limited ({r.policy or 'RATE_LIMIT'}): {msg}"
         return redact(msg, self._secrets())[:300]
 
-    def _fail(self, capability: Capability, r: _Reply) -> ProviderResult:
+    def _fail(self, capability: Capability, r: _Reply, *, wrote: bool = False) -> ProviderResult:
+        """``wrote=True`` marks the failed call as the WRITE itself (POST/PATCH). A write that got no usable answer (a timeout, no response, a
+        5xx) may nevertheless have been applied: ``data["outcome_unknown"]`` says so, so a caller records it as UNCERTAIN and looks it up
+        rather than treating it as a plain failure to retry. A 4xx (or a 429 that was not processed) is a definite refusal."""
         data: Dict[str, Any] = {}
         scopes = _missing_scopes(r.data)
         if scopes:
             data["missing_scopes"] = scopes
+        if wrote and (r.error or r.status >= 500):
+            data["outcome_unknown"] = True
+        data["http_status"] = r.status
         return ProviderResult(ok=False, capability=capability.name, error=self._why(r), retryable=r.retryable, data=data)
 
     @staticmethod

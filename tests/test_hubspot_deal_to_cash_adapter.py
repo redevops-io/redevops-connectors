@@ -530,3 +530,130 @@ def test_setup_guide_and_connect_descriptor_ask_for_the_read_scopes_only():
     assert not any(s.endswith(".write") for s in g.required_scopes)
     assert tuple(connect_descriptor("hubspot").scopes) == SCOPES_READ
     assert g.safe_write_capability == ""         # no write is offered as a "safe test" on a customer's CRM
+
+
+# ═══ second live pass (2026-12-12, developer test account): pagination, the 10,000 cap, uncertain writes, recovery lookups ═══════════════
+def _page(n_from, n, *, total, after=None):
+    body = {"total": total, "results": [{"id": str(i), "properties": {"dealname": f"d{i}"}} for i in range(n_from, n_from + n)]}
+    if after:
+        body["paging"] = {"next": {"after": str(after)}}
+    return Response(200, json=body)
+
+
+def test_deal_search_pages_past_one_hundred_results_and_follows_the_cursor(resolver):
+    t = Seq().route("POST", "/crm/v3/objects/deals/search", [_page(1, 100, total=108, after=100), _page(101, 8, total=108)])
+    a, clock = adapter(t, resolver)
+    r = a.execute("crm.deal.search", {}, None)
+    assert r.ok and len(r.data["deals"]) == 108 and r.data["pages"] == 2 and r.data["truncated"] is False
+    bodies = [json.loads(c["body"]) for c in t.sent("POST", "/deals/search")]
+    assert bodies[0]["limit"] == 100 and "after" not in bodies[0] and bodies[1]["after"] == "100"
+    assert clock.slept and clock.slept[0] >= 0.2                       # the 5-per-second pacing between pages
+
+
+def test_the_ten_thousand_result_cap_is_reported_not_silently_dropped(resolver):
+    pages = [_page(i * 200 + 1, 200, total=25_000, after=(i + 1) * 200) for i in range(60)]
+    t = Seq().route("POST", "/crm/v3/objects/deals/search", pages)
+    a, _ = adapter(t, resolver)
+    r = a.execute("crm.deal.search", {"limit": 200, "max_pages": 100}, None)
+    assert r.ok and len(r.data["deals"]) == 10_000 and r.data["pages"] == 50 and r.data["truncated"] is True
+    assert len(t.sent("POST", "/deals/search")) == 50                  # it stopped at the cap: no 51st request, which HubSpot would reject
+
+
+def test_a_result_set_larger_than_what_was_returned_is_truncated_even_without_a_next_cursor(resolver):
+    t = Seq().route("POST", "/crm/v3/objects/deals/search", _page(1, 100, total=10_001))          # the last page carries no cursor, but total says more
+    a, _ = adapter(t, resolver)
+    r = a.execute("crm.deal.search", {}, None)
+    assert r.ok and r.data["truncated"] is True and r.data["total"] == 10_001
+    full = adapter(Seq().route("POST", "/crm/v3/objects/deals/search", _page(1, 100, total=100)), resolver)[0].execute("crm.deal.search", {}, None)
+    assert full.data["truncated"] is False
+
+
+def test_the_limit_is_capped_at_the_documented_page_size(resolver):
+    t = Seq().route("POST", "/crm/v3/objects/deals/search", _page(1, 1, total=1))
+    a, _ = adapter(t, resolver)
+    assert a.execute("crm.deal.search", {"limit": 5000}, None).ok and json.loads(t.sent("POST", "/deals/search")[0]["body"])["limit"] == 200
+
+
+def test_a_write_that_got_no_usable_answer_is_flagged_uncertain_and_a_refusal_is_not(resolver):
+    for status, body, unknown in ((502, {"message": "bad gateway"}, True), (500, {"message": "x"}, True), (400, {"message": "bad"}, False),
+                                  (403, {"message": "no"}, False), (404, {"message": "gone"}, False)):
+        t = Seq().route("PATCH", "/crm/v3/objects/deals/501", Response(status, json=body))
+        a, _ = adapter(t, resolver)
+        r = a.execute("crm.deal.update", {"deal_id": "501", "properties": {"redevops_x": "1"}}, ENV)
+        assert not r.ok and bool(r.data.get("outcome_unknown")) is unknown, status
+    lost = Seq().route("PATCH", "/crm/v3/objects/deals/501", Response(599, text="transport failure"))
+    r = adapter(lost, resolver)[0].execute("crm.deal.update", {"deal_id": "501", "properties": {"redevops_x": "1"}}, ENV)
+    assert not r.ok and r.data.get("outcome_unknown") is True and len(lost.calls) == 1             # never replayed by the adapter
+    # a 429 that exhausted its retries was NOT processed: a definite failure, not an uncertain one
+    limited = Seq().route("PATCH", "/crm/v3/objects/deals/501", R(429, "error_rate_limited_ten_secondly.json"))
+    r2 = adapter(limited, resolver, max_retries=1)[0].execute("crm.deal.update", {"deal_id": "501", "properties": {"redevops_x": "1"}}, ENV)
+    assert not r2.ok and not r2.data.get("outcome_unknown") and r2.retryable
+    # a failed READ is never flagged (nothing was written)
+    rd = adapter(Seq().route("GET", "/crm/v3/objects/deals/501", Response(500, json={"message": "x"})), resolver, max_retries=0)[0]
+    assert not rd.execute("crm.deal.read", {"deal_id": "501"}, None).data.get("outcome_unknown")
+
+
+def test_daily_limit_on_a_write_is_a_definite_failure_with_the_policy_named(resolver):
+    t = Seq().route("POST", "/crm/v3/objects/notes", R(429, "error_rate_limited_daily.json"))
+    a, clock = adapter(t, resolver)
+    r = a.execute("crm.note.create", {"body": "x", "contact_id": "1"}, ENV)
+    assert not r.ok and "DAILY" in r.error and len(t.calls) == 1 and not clock.slept and not r.data.get("outcome_unknown")
+
+
+# ── locate: the read-only recovery lookup ─────────────────────────────────────────
+def test_locate_finds_a_task_by_its_marker_and_says_when_it_is_absent(resolver):
+    key = "rdo-abc123"
+    marked = {"results": [{"id": "9001", "properties": {"hs_task_body": f"text\n\n[rdo:{key}]"}}]}
+    t = (Seq().route("GET", "/crm/v4/objects/deals/501/associations/tasks", Response(200, json={"results": [{"toObjectId": 9001}]}))
+         .route("POST", "/crm/v3/objects/tasks/batch/read", Response(200, json=marked))
+         .route("GET", "/crm/v3/objects/tasks/9001", Response(200, json={"id": "9001", "properties": {"hs_task_body": f"[rdo:{key}]"}})))
+    a, _ = adapter(t, resolver)
+    hit = a.locate("crm.task.create", {"deal_id": "501", "idempotency_key": key})
+    assert hit.found and hit.resource_ref == "tasks/9001" and hit.data["authoritative"] is True
+    miss = a.locate("crm.task.create", {"deal_id": "501", "idempotency_key": "rdo-other"})
+    assert not miss.found and miss.data["authoritative"] is True
+    assert not [c for c in t.calls if c["method"] in ("POST",) and "batch/read" not in c["url"]]    # a lookup never writes
+
+
+def test_locate_is_not_authoritative_when_the_walk_cannot_be_read(resolver):
+    t = Seq().route("GET", "/crm/v4/objects/deals/501/associations/tasks", Response(500, json={"message": "down"}))
+    a, _ = adapter(t, resolver, max_retries=1)
+    o = a.locate("crm.task.create", {"deal_id": "501", "idempotency_key": "rdo-x"})
+    assert not o.found and o.data["authoritative"] is False and o.data["error"]
+    assert a.locate("crm.task.create", {"deal_id": "501"}).data["authoritative"] is False         # no key: cannot look
+    assert a.locate("crm.deal.update", {"deal_id": "501"}).data["authoritative"] is False         # no marker to look for: the caller compares the deal
+
+
+def test_locate_finds_a_live_invoice_on_the_deal_but_not_a_voided_one(resolver):
+    def routes(status):
+        return (Seq().route("GET", "/crm/v4/objects/deals/501/associations/invoices", Response(200, json={"results": [{"toObjectId": 7001}]}))
+                .route("POST", "/crm/v3/objects/invoices/batch/read", Response(200, json={"results": [{"id": "7001", "properties": {"hs_invoice_status": status}}]}))
+                .route("GET", "/crm/v3/objects/invoices/7001", Response(200, json={"id": "7001", "properties": {"hs_invoice_status": status}})))
+    assert adapter(routes("draft"), resolver)[0].locate("commerce.invoice.draft.create", {"deal_id": "501"}).resource_ref == "invoices/7001"
+    gone = adapter(routes("voided"), resolver)[0].locate("commerce.invoice.draft.create", {"deal_id": "501"})
+    assert not gone.found and gone.data["authoritative"] is True
+
+
+# ── real invoice shapes (recorded 2026-12-12 on the developer test account; synthetic data, ids and addresses replaced) ──────────────────
+REAL_INVOICE_OPEN = {"id": "7101", "properties": {
+    "hs_amount_billed": "4200.00", "hs_amount_paid": "0.00", "hs_balance_due": "4200.00", "hs_currency": "USD", "hs_discounts_total": "0.00",
+    "hs_due_date": "2026-12-28T00:00:00Z", "hs_invoice_billable": "true", "hs_invoice_date": "2026-11-20T00:00:00Z",
+    "hs_invoice_latest_contact_email": "rdo-demo-a@example.com", "hs_invoice_payment_collection_method": "none", "hs_invoice_status": "open",
+    "hs_number": "INV-1001", "hs_purchase_order_number": "RDO-SEED-INV-A", "hs_subtotal": "4200.00", "hs_taxes_total": "0.00"}}
+REAL_INVOICE_DRAFT_LAGGING = {"id": "7102", "properties": {                 # a fresh draft: hs_amount_billed is not filled in yet (seen for several seconds)
+    "hs_balance_due": "0.00", "hs_currency": "USD", "hs_due_date": "2027-01-05T00:00:00Z", "hs_invoice_date": "2026-11-25T00:00:00Z",
+    "hs_invoice_status": "draft", "hs_number": "INV-DRAFT", "hs_subtotal": "0.00"}}
+
+
+def test_invoice_read_returns_the_real_shapes_unchanged_and_the_default_properties_ask_for_what_matters(resolver):
+    from redevops_connectors.providers.hubspot import INVOICE_PROPERTIES
+    for needed in ("hs_amount_billed", "hs_balance_due", "hs_amount_paid", "hs_invoice_status_details", "hs_due_date", "hs_invoice_status", "hs_currency", "hs_number"):
+        assert needed in INVOICE_PROPERTIES
+    t = (Seq().route("POST", "/crm/v3/objects/invoices/batch/read", Response(200, json={"results": [REAL_INVOICE_OPEN, REAL_INVOICE_DRAFT_LAGGING]}))
+         .route("POST", "/crm/v4/associations/invoices/commerce_payments/batch/read", Response(200, json={"results": []})))
+    a, _ = adapter(t, resolver)
+    r = a.execute("commerce.invoice.read", {"invoice_ids": ["7101", "7102"]}, None)
+    assert r.ok and [i["id"] for i in r.data["invoices"]] == ["7101", "7102"] and r.data["payments"] == []
+    assert r.data["invoices"][0]["properties"]["hs_balance_due"] == "4200.00" and "hs_amount_billed" not in r.data["invoices"][1]["properties"]
+    body = json.loads(t.sent("POST", "/invoices/batch/read")[0]["body"])
+    assert "hs_amount_paid" in body["properties"] and "hs_invoice_status_details" in body["properties"]
