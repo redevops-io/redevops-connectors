@@ -119,6 +119,14 @@ class _TooLarge(Exception):
     pass
 
 
+def _lower_headers(h) -> Dict[str, str]:
+    """Response headers as a plain dict with lower-cased names (a repeated header keeps its last value)."""
+    try:
+        return {str(k).lower(): str(v) for k, v in (h.items() if h is not None else ())}
+    except Exception:  # noqa: BLE001 - headers are advisory; never fail a response over them
+        return {}
+
+
 def _read_text(fh) -> str:
     """The body as text: at most MAX_RESPONSE_BYTES, and bytes that are not UTF-8 are replaced, not raised."""
     data = fh.read(MAX_RESPONSE_BYTES + 1)
@@ -158,7 +166,7 @@ class UrllibTransport:
             with _OPENER.open(req, timeout=timeout) as fh:
                 raw = _read_text(fh)
                 status = fh.status
-                hdrs = {k.lower(): v for k, v in fh.headers.items()}
+                rheaders = _lower_headers(fh.headers)
         except urllib.error.HTTPError as e:  # 4xx/5xx carry a body
             if e.code in (301, 302, 303, 307, 308):
                 raise RedirectNotFollowed(e.code, e.headers.get("Location", "") if e.headers else "") from None
@@ -167,7 +175,7 @@ class UrllibTransport:
             except _TooLarge:
                 raw = ""
             status = e.code
-            hdrs = {k.lower(): v for k, v in e.headers.items()} if e.headers else {}
+            rheaders = _lower_headers(e.headers)
         except _TooLarge:
             return Response(status=NO_RESPONSE_STATUS, text=f"transport failure: the response is larger than {MAX_RESPONSE_BYTES} bytes")
         except TimeoutError:
@@ -184,4 +192,4 @@ class UrllibTransport:
             parsed = obj if isinstance(obj, dict) else None
         except ValueError:
             parsed = None
-        return Response(status=status, text=raw, json=parsed, headers=hdrs)
+        return Response(status=status, text=raw, json=parsed, headers=rheaders)

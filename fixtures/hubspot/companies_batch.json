@@ -1,0 +1,12 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "901",
+      "properties": {
+        "name": "Northwind Demo",
+        "domain": "northwind.example"
+      }
+    }
+  ]
+}

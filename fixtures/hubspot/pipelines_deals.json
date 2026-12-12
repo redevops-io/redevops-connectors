@@ -1,0 +1,56 @@
+{
+  "results": [
+    {
+      "id": "default",
+      "label": "Sales Pipeline",
+      "displayOrder": 0,
+      "stages": [
+        {
+          "id": "appointmentscheduled",
+          "label": "Appointment Scheduled",
+          "displayOrder": 0,
+          "metadata": {
+            "isClosed": "false",
+            "probability": "0.2"
+          }
+        },
+        {
+          "id": "contractsent",
+          "label": "Contract Sent",
+          "displayOrder": 1,
+          "metadata": {
+            "isClosed": "false",
+            "probability": "0.8"
+          }
+        },
+        {
+          "id": "closedwon",
+          "label": "Closed Won",
+          "displayOrder": 2,
+          "metadata": {
+            "isClosed": "true",
+            "probability": "1.0"
+          }
+        },
+        {
+          "id": "closedlost",
+          "label": "Closed Lost",
+          "displayOrder": 3,
+          "metadata": {
+            "isClosed": "true",
+            "probability": "0.0"
+          }
+        },
+        {
+          "id": "tricky",
+          "label": "Closed won",
+          "displayOrder": 4,
+          "metadata": {
+            "isClosed": "false",
+            "probability": "0.8"
+          }
+        }
+      ]
+    }
+  ]
+}

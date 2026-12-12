@@ -1,0 +1,17 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "7001",
+      "properties": {
+        "hs_invoice_status": "paid",
+        "hs_currency": "USD",
+        "hs_invoice_date": "2026-10-02T00:00:00.000Z",
+        "hs_due_date": "2026-11-01T00:00:00.000Z",
+        "hs_number": "INV-0001",
+        "hs_amount_billed": "12500.00",
+        "hs_balance_due": "0.00"
+      }
+    }
+  ]
+}

@@ -1,0 +1,16 @@
+{
+  "status": "error",
+  "message": "This app hasn't been granted all required scopes to make this call.",
+  "correlationId": "c0ffee00-0000-4000-8000-000000000002",
+  "category": "MISSING_SCOPES",
+  "errors": [
+    {
+      "message": "One or more of the following scopes are required: [crm.objects.deals.read]",
+      "context": {
+        "requiredGranularScopes": [
+          "crm.objects.deals.read"
+        ]
+      }
+    }
+  ]
+}

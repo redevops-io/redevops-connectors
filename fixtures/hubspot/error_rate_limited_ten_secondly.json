@@ -1,0 +1,7 @@
+{
+  "status": "error",
+  "message": "You have reached your ten_secondly_rolling limit.",
+  "errorType": "RATE_LIMIT",
+  "correlationId": "c0ffee00-0000-4000-8000-000000000004",
+  "policyName": "TEN_SECONDLY_ROLLING"
+}

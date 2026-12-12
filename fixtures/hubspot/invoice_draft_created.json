@@ -1,0 +1,11 @@
+{
+  "id": "7002",
+  "properties": {
+    "hs_currency": "USD",
+    "hs_invoice_status": "draft",
+    "hs_object_id": "7002"
+  },
+  "createdAt": "2026-10-01T00:00:00.000Z",
+  "updatedAt": "2026-10-01T00:00:00.000Z",
+  "archived": false
+}
