@@ -14,6 +14,7 @@
 - 14 provider adapters, exercised against canned fixtures in `fixtures/`: Gmail, Google Calendar, HubSpot, Stripe, Polar, Slack, WhatsApp Cloud API, WhatsApp (WAHA), Klaviyo, Postiz, Ayrshare, Blotato, Apollo, Web.
 - A 15th, **Shopify (read-only payouts)**, exercised against synthetic fixtures in `fixtures/shopify/` only. It has never run against Shopify, and its payout capabilities cannot be exercised on a development store; see agentic-os `docs/SHOPIFY_PAYOUTS_INTEGRATION.md`.
 - HubSpot deal-to-cash surface (deals, line items, invoices + payments, pipelines, deal-property update, task, draft invoice; idempotent writes, read-back by typed reference, 429 backoff): FIXTURE-VERIFIED against synthetic fixtures (`fixtures/hubspot/manifest.json`); never run against a HubSpot account, developer test account included.
+- HubSpot authorization (`providers/hubspot_auth.py`, `hubspot_fake.py`): user-level (default), account-level and service-key modes; authorization code + PKCE, one-shot state, refresh on TTL with rotation, revoke (v1 DELETE), per-person credential by reference, no fallback to another credential on a 401/403. TESTED ONLY against a stateful fake HubSpot (two users with different record visibility); never run against HubSpot. OAuth and minimum-scope qualification are NOT_QUALIFIED until the OAuth apps and two test users with different record access exist.
 
 ## Not supported / not established
 

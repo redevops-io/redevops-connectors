@@ -19,6 +19,8 @@ from .whatsapp import WhatsAppAdapter
 from .whatsapp_waha import WhatsAppWahaAdapter
 from .web import WebAdapter
 from .hubspot import HubSpotAdapter
+from .hubspot_auth import (AuthMode as HubSpotAuthMode, ExecutionIdentity as HubSpotExecutionIdentity, HubSpotAppConfig, HubSpotAuth, HubSpotAuthError,
+                           HubSpotConnection, HubSpotOAuthClient)
 from .stripe import StripeAdapter
 from .polar import PolarAdapter
 from .apollo import ApolloAdapter
@@ -36,7 +38,7 @@ __all__ = [
     "WhatsAppAdapter",
     "WhatsAppWahaAdapter",
     "WebAdapter",
-    "HubSpotAdapter",
+    "HubSpotAdapter", "HubSpotAuthMode", "HubSpotExecutionIdentity", "HubSpotAppConfig", "HubSpotAuth", "HubSpotAuthError", "HubSpotConnection", "HubSpotOAuthClient",
     "StripeAdapter",
     "PolarAdapter",
     "ApolloAdapter",
