@@ -1,0 +1,32 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "801",
+      "properties": {
+        "email": "dana@northwind.example",
+        "firstname": "Dana",
+        "lastname": "Whitfield",
+        "company": "Northwind Demo"
+      }
+    },
+    {
+      "id": "802",
+      "properties": {
+        "email": "sam@contoso.example",
+        "firstname": "Sam",
+        "lastname": "Okafor",
+        "company": "Contoso Demo"
+      }
+    },
+    {
+      "id": "803",
+      "properties": {
+        "email": "lee@fabrikam.example",
+        "firstname": "Lee",
+        "lastname": "Brandt",
+        "company": "Fabrikam Demo"
+      }
+    }
+  ]
+}

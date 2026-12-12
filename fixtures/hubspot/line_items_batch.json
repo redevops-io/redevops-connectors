@@ -1,0 +1,25 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "id": "1001",
+      "properties": {
+        "name": "Implementation",
+        "quantity": "2",
+        "price": "5000.00",
+        "amount": "10000.00",
+        "hs_sku": "IMPL"
+      }
+    },
+    {
+      "id": "1002",
+      "properties": {
+        "name": "Support (annual)",
+        "quantity": "1",
+        "price": "2500.00",
+        "amount": "2500.00",
+        "hs_sku": "SUP"
+      }
+    }
+  ]
+}

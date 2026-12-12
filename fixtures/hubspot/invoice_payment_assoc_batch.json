@@ -1,0 +1,22 @@
+{
+  "status": "COMPLETE",
+  "results": [
+    {
+      "from": {
+        "id": "7001"
+      },
+      "to": [
+        {
+          "toObjectId": 8001,
+          "associationTypes": [
+            {
+              "category": "HUBSPOT_DEFINED",
+              "typeId": 541,
+              "label": null
+            }
+          ]
+        }
+      ]
+    }
+  ]
+}

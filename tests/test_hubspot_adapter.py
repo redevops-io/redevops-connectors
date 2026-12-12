@@ -37,7 +37,8 @@ def transport():
 
 
 def _adapter(transport, resolver):
-    return HubSpotAdapter(transport=transport, resolver=resolver, credential_ref="hubspot:token")
+    # no real sleeping on a retried 429: the adapter backs off through the injected sleep
+    return HubSpotAdapter(transport=transport, resolver=resolver, credential_ref="hubspot:token", sleep=lambda s: None)
 
 
 def test_connect_reports_connected(transport, resolver):
