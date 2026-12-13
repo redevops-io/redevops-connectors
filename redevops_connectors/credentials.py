@@ -35,6 +35,10 @@ class InMemorySecretResolver:
         self._store[ref] = dict(material)
         return ref
 
+    def delete(self, ref: CredentialRef) -> None:
+        """Remove the material behind ``ref`` (idempotent: a ref that is not there is already deleted)."""
+        self._store.pop(ref, None)
+
     def resolve(self, ref: CredentialRef) -> Mapping[str, str]:
         if ref not in self._store:
             raise KeyError(f"no credential material for ref {ref!r}")

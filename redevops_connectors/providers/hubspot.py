@@ -65,6 +65,7 @@ from ..base_url import path_segment
 from ..credentials import redact
 from ..oauth import OAuth2Config
 from ..transport import Response, TransportTimeout
+from .hubspot_auth import AuthMode, ExecutionIdentity, HubSpotAuth, HubSpotAuthError
 
 _HOST = "https://api.hubapi.com"
 #: HUBSPOT_DEFINED association type ids (official associations reference, read 2026-12-12).
@@ -131,10 +132,12 @@ def hubspot_oauth_config(*, client_id: str, client_secret_ref: str, redirect_uri
 
 class _Reply:
     """One HubSpot answer, normalized. ``error`` is non-empty when no usable HTTP answer arrived (timeout / no response)."""
-    __slots__ = ("status", "data", "headers", "error", "policy")
+    __slots__ = ("status", "data", "headers", "error", "policy", "auth_code", "auth_retryable")
 
-    def __init__(self, status: int, data: Mapping[str, Any], headers: Mapping[str, str], error: str = "", policy: str = "") -> None:
+    def __init__(self, status: int, data: Mapping[str, Any], headers: Mapping[str, str], error: str = "", policy: str = "",
+                 auth_code: str = "", auth_retryable: bool = False) -> None:
         self.status, self.data, self.headers, self.error, self.policy = status, dict(data or {}), dict(headers or {}), error, policy
+        self.auth_code, self.auth_retryable = auth_code, auth_retryable     # set when NO request was made because the authorization could not supply a bearer
 
     @property
     def ok(self) -> bool:
@@ -142,6 +145,8 @@ class _Reply:
 
     @property
     def retryable(self) -> bool:
+        if self.auth_code:                       # no request left: retrying is only meaningful when the token endpoint was unreachable (same credential)
+            return self.auth_retryable
         return bool(self.error) or (self.status == 429 and self.policy != "DAILY") or self.status >= 500
 
 
@@ -151,8 +156,13 @@ class HubSpotAdapter(BaseAdapter):
     def __init__(self, *, transport, resolver, credential_ref="",
                  sleep: Optional[Callable[[float], None]] = None, clock: Optional[Callable[[], float]] = None,
                  max_retries: int = 3, max_backoff_s: float = 10.0,
-                 extra_writable_properties: Iterable[str] = ()) -> None:
+                 extra_writable_properties: Iterable[str] = (), auth: Optional[HubSpotAuth] = None) -> None:
+        """``auth``: the authorization this adapter acts under (``hubspot_auth.HubSpotAuth``: ONE connection's token and the identity it is made as).
+        With ``auth`` the adapter uses that credential and no other: ``credential_ref`` and any ref passed to ``connect`` are ignored, and nothing
+        retries a refused call with another credential. Without it the adapter behaves as before (a bearer resolved from ``credential_ref``: a
+        service key or a pasted token)."""
         super().__init__(transport=transport, resolver=resolver, credential_ref=credential_ref)
+        self._auth = auth
         self._sleep = sleep or time.sleep
         self._clock = clock or time.monotonic
         self._max_retries = max(0, int(max_retries))
@@ -176,6 +186,27 @@ class HubSpotAdapter(BaseAdapter):
             Capability("crm.task.create", tier=2, write=True),
             Capability("commerce.invoice.draft.create", tier=3, write=True),
         )
+
+    # ── identity ────────────────────────────────────────────────────────────────
+    @property
+    def identity(self) -> Optional[ExecutionIdentity]:
+        """Who this adapter's calls are made as; None for the legacy bearer-from-ref path (no authorization mode was declared)."""
+        return self._auth.identity if self._auth is not None else None
+
+    @property
+    def auth_mode(self) -> Optional[AuthMode]:
+        return self._auth.mode if self._auth is not None else None
+
+    def execute(self, capability: str, request: Mapping[str, Any], envelope: Optional[object] = None) -> ProviderResult:
+        """As the base ``execute``; a result of an adapter with an authorization also carries the identity the call was made as under
+        ``data["_identity"]`` (ids only), so a receipt records the effective principal, not the process that happened to run it."""
+        res = super().execute(capability, request, envelope)
+        if self._auth is None:
+            return res
+        import dataclasses as _dc  # noqa: PLC0415
+        data = dict(res.data)
+        data["_identity"] = self._auth.identity.as_record()
+        return _dc.replace(res, data=data)
 
     # ── connection ──────────────────────────────────────────────────────────────
     def connect(self, config: Mapping[str, Any], credential_ref: str) -> ConnectionState:
@@ -579,11 +610,15 @@ class HubSpotAdapter(BaseAdapter):
 
     # ── internals ───────────────────────────────────────────────────────────────
     def _auth_header(self, credential_ref: str = "") -> Dict[str, str]:
+        if self._auth is not None:                    # the bound connection's token, whatever ref the caller named: there is no second credential
+            return {"Authorization": f"Bearer {self._auth.bearer()}"}
         mat = self._material(credential_ref)
         token = mat.get("access_token") or mat.get("api_key") or ""
         return {"Authorization": f"Bearer {token}"}
 
     def _secrets(self) -> Tuple[str, ...]:
+        if self._auth is not None:
+            return self._auth.known_secrets()
         try:
             return tuple(v for v in self._material("").values() if v)
         except Exception:  # noqa: BLE001 - no material to redact
@@ -611,9 +646,16 @@ class HubSpotAdapter(BaseAdapter):
         scopes = _missing_scopes(r.data)
         if scopes:
             data["missing_scopes"] = scopes
-        if wrote and (r.error or r.status >= 500):
+        if wrote and (r.error or r.status >= 500) and not r.auth_code:      # auth_code: no request left, so nothing can have been applied
             data["outcome_unknown"] = True
         data["http_status"] = r.status
+        kind = _authorization_outcome(r, scopes)
+        if kind:
+            # the authorization (or HubSpot, for this person) said no. Reported as such; never retried with a broader or different credential.
+            data["authorization_denied"] = kind
+            data["credential_fallback"] = "none"
+            if self._auth is not None:
+                data["_identity"] = self._auth.identity.as_record()
         return ProviderResult(ok=False, capability=capability.name, error=self._why(r), retryable=r.retryable, data=data)
 
     @staticmethod
@@ -625,13 +667,16 @@ class HubSpotAdapter(BaseAdapter):
         """One HubSpot call with rate-limit handling. ``retry=True`` (reads) also retries a 5xx or a timeout; a 429 is retried for
         every call (the request was not processed) unless the daily limit is the one that was hit. Backoff is capped."""
         url = _HOST + path + ("?" + urllib.parse.urlencode(query) if query else "")
-        headers = self._auth_header(credential_ref)
-        payload = None
-        if body is not None:
-            headers["Content-Type"] = "application/json"
-            payload = _json.dumps(body).encode("utf-8")
+        payload = _json.dumps(body).encode("utf-8") if body is not None else None
         attempt = 0
         while True:
+            # the bearer is asked for on EVERY attempt (a backoff can outlast the 30-minute token), and from this connection's authorization only
+            try:
+                headers = self._auth_header(credential_ref)
+            except HubSpotAuthError as e:
+                return _Reply(0, {}, {}, error=f"authorization unavailable ({e.code}): {e.reason}"[:300], auth_code=e.code, auth_retryable=e.retryable)
+            if body is not None:
+                headers["Content-Type"] = "application/json"
             if search:
                 wait = SEARCH_MIN_INTERVAL_S - (self._clock() - self._last_search)
                 if wait > 0:
@@ -643,6 +688,7 @@ class HubSpotAdapter(BaseAdapter):
             except TransportTimeout:
                 reply = _Reply(0, {}, {}, error="timeout")
             self._note_rate_limit(reply)
+            # 401 and 403 are answers, not obstacles: they are never retried here, and never with another credential (there is none to try)
             again = (reply.status == 429 and reply.policy != "DAILY") or (retry and (bool(reply.error) or reply.status >= 500))
             if not again or attempt >= self._max_retries:
                 return reply
@@ -765,6 +811,18 @@ def _float(v: Any) -> Optional[float]:
         return float(v)
     except (TypeError, ValueError):
         return None
+
+
+def _authorization_outcome(r: "_Reply", scopes: Sequence[str]) -> str:
+    """Why a call was refused for authorization reasons, or "" when it was not. ``unauthorized`` (401), ``insufficient_scope`` (403 naming scopes),
+    ``forbidden`` (403: the token is valid but this person may not do or see this), ``authorization_unavailable`` (no bearer could be supplied)."""
+    if r.auth_code:
+        return "authorization_unavailable"
+    if r.status == 401:
+        return "unauthorized"
+    if r.status == 403:
+        return "insufficient_scope" if scopes else "forbidden"
+    return ""
 
 
 def _error_message(data: Any) -> str:
