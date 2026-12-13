@@ -17,6 +17,7 @@ from redevops_connectors.providers.hubspot_auth import (
     ACCESS_TOKEN_TTL_S, STATUS_ACTIVE, STATUS_NEEDS_RECONNECT, STATUS_REVOKED, AuthMode, HubSpotAppConfig, HubSpotAuth, HubSpotAuthError,
     HubSpotOAuthClient, code_challenge_s256, new_code_verifier)
 from redevops_connectors.providers.hubspot_fake import FakeHubSpot
+from redevops_connectors.transport import Response
 
 REDIRECT = "http://localhost:8976/callback"
 SERVICE_KEY = "pat-fake-service-key-account-wide"
@@ -111,7 +112,7 @@ def test_state_is_one_shot_bound_to_the_initiator_and_expires(w):
     q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.url).query))
     code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(w.fake.consent("client-user", "1", q)).query))["code"]
     with pytest.raises(HubSpotAuthError) as e:
-        w.user_client.complete(code, "not-the-state")
+        w.user_client.complete(code, "not-the-state", principal="alice")
     assert e.value.code == "state_invalid"
     with pytest.raises(HubSpotAuthError) as e:                                   # someone else's callback with the right state
         w.user_client.complete(code, req.state, principal="mallory")
@@ -122,8 +123,37 @@ def test_state_is_one_shot_bound_to_the_initiator_and_expires(w):
     req2 = w.user_client.begin("alice")
     w.fake.advance(601)
     with pytest.raises(HubSpotAuthError) as e:
-        w.user_client.complete("c", req2.state)
+        w.user_client.complete("c", req2.state, principal="alice")
     assert e.value.code == "state_invalid"
+
+
+def test_a_callback_that_is_not_authenticated_as_the_initiator_is_refused_and_nothing_is_stored(w):
+    """Login CSRF: a state handed to someone else must never attach THEIR HubSpot grant to the initiator's identity."""
+    req = w.user_client.begin("alice", tenant="acme")
+    q = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(req.url).query))
+    code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(w.fake.consent("client-user", "1", q)).query))["code"]
+    n = len(w.fake.token_requests)
+    with pytest.raises(HubSpotAuthError) as e:
+        w.user_client.complete(code, req.state, principal="")                     # an unauthenticated callback is not accepted
+    assert e.value.code == "principal_required"
+    assert len(w.fake.token_requests) == n                                         # the code was never exchanged
+    assert not [k for k in w.resolver._store if k.startswith("hubspot:oauth")]
+    req2 = w.user_client.begin("alice", tenant="acme")
+    with pytest.raises(HubSpotAuthError) as e:                                     # right person, another tenant's session
+        w.user_client.complete(code, req2.state, principal="alice", tenant="globex")
+    assert e.value.code == "state_tenant_mismatch"
+    assert not [k for k in w.resolver._store if k.startswith("hubspot:oauth")]
+
+
+def test_a_denied_consent_or_a_callback_without_a_code_consumes_the_state_and_stores_nothing(w):
+    req = w.user_client.begin("alice")
+    with pytest.raises(HubSpotAuthError) as e:                                     # ?error=access_denied&state=...: no code
+        w.user_client.complete("", req.state, principal="alice")
+    assert e.value.code == "code_missing"
+    with pytest.raises(HubSpotAuthError) as e:                                     # the same state replayed
+        w.user_client.complete("anything", req.state, principal="alice")
+    assert e.value.code == "state_invalid"
+    assert not [k for k in w.resolver._store if k.startswith("hubspot:oauth")] and not w.fake.token_requests
 
 
 def test_a_tampered_pkce_challenge_is_rejected_by_the_provider_and_nothing_is_stored(w):
@@ -132,7 +162,7 @@ def test_a_tampered_pkce_challenge_is_rejected_by_the_provider_and_nothing_is_st
     q["code_challenge"] = code_challenge_s256(new_code_verifier())               # a different verifier than the one we hold
     code = dict(urllib.parse.parse_qsl(urllib.parse.urlsplit(w.fake.consent("client-user", "1", q)).query))["code"]
     with pytest.raises(HubSpotAuthError) as e:
-        w.user_client.complete(code, req.state)
+        w.user_client.complete(code, req.state, principal="alice")
     assert e.value.code == "grant_rejected"
     assert not [k for k in w.resolver._store if k.startswith("hubspot:oauth")]
 
@@ -258,6 +288,48 @@ def test_a_rejected_refresh_token_needs_a_reconnect_and_nothing_else_is_tried(w)
     assert not res2.ok and len(w.fake.token_requests) == n_tok and len(w.fake.crm_calls()) == n_crm
 
 
+def test_a_rate_limited_token_endpoint_is_retryable_and_does_not_kill_the_connection(w):
+    conn = w.connect(w.user_client, "alice", "2")
+    a = w.adapter(w.user_client, conn)
+    w.fake.advance(ACCESS_TOKEN_TTL_S)
+    real = w.fake.request
+
+    class Limited:
+        limit = True
+
+        def request(self, method, url, **kw):
+            if self.limit and "/oauth/v3/token" in url and "introspect" not in url:
+                return Response(429, json={"status": "error", "message": "rate limit"})
+            return real(method, url, **kw)
+    lim = Limited()
+    w.user_client._transport = lim
+    res = search(a)
+    assert not res.ok and res.retryable is True and res.data["authorization_denied"] == "authorization_unavailable"
+    assert dict(w.resolver.resolve(conn.ref))["status"] == STATUS_ACTIVE                 # a 429 is not "the grant was rejected"
+    lim.limit = False
+    assert deal_ids(search(a)) == ["502"]
+    assert w.fake.credentials_used() == {"user:2:user-level-app"}
+
+
+def test_concurrent_calls_after_expiry_refresh_once_with_one_credential(w):
+    import threading
+    conn = w.connect(w.user_client, "alice", "1")
+    w.fake.advance(ACCESS_TOKEN_TTL_S * 2)
+    n0 = len(w.fake.token_requests)
+    got, errs = [], []
+
+    def go():
+        try:
+            got.append(w.user_client.access_token(conn.ref, "alice", "acme"))
+        except Exception as e:  # noqa: BLE001
+            errs.append(e)
+    ts = [threading.Thread(target=go) for _ in range(8)]
+    [t.start() for t in ts]
+    [t.join() for t in ts]
+    assert not errs and len(set(got)) == 1
+    assert [t["grant_type"] for t in w.fake.token_requests[n0:]] == ["refresh_token"]      # one refresh served all eight callers
+
+
 def test_an_unreachable_token_endpoint_is_retryable_for_the_same_credential_only(w):
     conn = w.connect(w.user_client, "alice", "2")
     a = w.adapter(w.user_client, conn)
@@ -285,6 +357,29 @@ def test_one_persons_connection_cannot_be_used_by_another_even_with_the_ref(w):
         w.acct_client.access_token(conn.ref, "alice")
     assert e.value.code == "mode_mismatch"
     assert len(w.fake.calls) == n and w.resolver.resolve(conn.ref)
+
+
+def test_one_tenants_connection_cannot_be_used_by_the_same_principal_id_in_another_tenant(w):
+    conn = w.connect(w.user_client, "alice", "1", tenant="acme")
+    n = len(w.fake.calls)
+    with pytest.raises(HubSpotAuthError) as e:
+        w.user_client.access_token(conn.ref, "alice", "globex")
+    assert e.value.code == "connection_not_yours"
+    for op in (w.user_client.revoke, w.user_client.delete_credential, w.user_client.connection):
+        with pytest.raises(HubSpotAuthError):
+            op(conn.ref, "alice", "globex")
+    assert len(w.fake.calls) == n and w.resolver.resolve(conn.ref)["tenant"] == "acme"
+    assert w.user_client.access_token(conn.ref, "alice", "acme")
+    # the same person id and HubSpot user in another tenant is another connection and another stored record, not an overwrite of the first
+    other = w.connect(w.user_client, "alice", "1", tenant="globex")
+    assert other.ref != conn.ref and other.connection_id != conn.connection_id
+    assert w.resolver.resolve(conn.ref)["tenant"] == "acme" and w.resolver.resolve(other.ref)["tenant"] == "globex"
+    assert w.user_client.access_token(conn.ref, "alice", "acme") and w.user_client.access_token(other.ref, "alice", "globex")
+    # the bound authorization carries the connection's tenant: a connection record claiming another tenant is refused at the token source
+    forged = HubSpotAuth.oauth(w.user_client, type(conn)(conn.connection_id, conn.ref, conn.mode, conn.principal, "globex", conn.hub_id,
+                                                         conn.hubspot_user_id, conn.scopes))
+    with pytest.raises(HubSpotAuthError):
+        forged.bearer()
 
 
 def test_two_people_get_two_connections_and_two_refresh_tokens(w):

@@ -232,17 +232,23 @@ class HubSpotOAuthClient:
             self._pending.pop(s, None)
 
     # ── step 2: the callback ────────────────────────────────────────────────────────────────────────────────
-    def complete(self, code: str, state: str, *, principal: str = "") -> HubSpotConnection:
+    def complete(self, code: str, state: str, *, principal: str, tenant: Optional[str] = None) -> HubSpotConnection:
         """Exchange the code (with the PKCE verifier), find out whose token it is and what kind, and store the refresh token under a ref bound to that
-        person. ``principal``, when the callback is itself authenticated, must equal the person who began the connect."""
+        person. ``principal`` is the person the CALLBACK is authenticated as and is required: it must equal the person who began the connect, otherwise
+        a state that was handed to someone else (login CSRF) would attach that person's HubSpot grant to the initiator's identity. ``tenant``, when
+        given, must equal the tenant the connect was begun in."""
         now = self._clock()
         with self._lock:
             self._expire(now)
             pending = self._pending.pop(state, None)          # one-shot: a replayed state finds nothing
         if pending is None:
             raise HubSpotAuthError("state_invalid", "unknown, expired or already used state")
-        if principal and principal != pending.principal:
+        if not principal:
+            raise HubSpotAuthError("principal_required", "the callback must be authenticated as the person who began the connect")
+        if principal != pending.principal:
             raise HubSpotAuthError("state_principal_mismatch", "this connect was begun by someone else")
+        if tenant is not None and tenant != pending.tenant:
+            raise HubSpotAuthError("state_tenant_mismatch", "this connect was begun in another tenant")
         if not code:
             raise HubSpotAuthError("code_missing", "the redirect carried no authorization code")
         grant = self._token_call({"grant_type": "authorization_code", "code": code, "redirect_uri": pending.redirect_uri,
@@ -260,7 +266,7 @@ class HubSpotOAuthClient:
             self._delete_refresh_token(refresh)               # nothing is stored for a token we refuse
             raise HubSpotAuthError(problem[0], problem[1])
         hub, user = str(info.get("hub_id") or ""), str(info.get("user_id") or "")
-        cid = self.connection_id(self.config.mode, pending.principal, hub, user)
+        cid = self.connection_id(self.config.mode, pending.principal, hub, user, pending.tenant)
         ref = f"{self._prefix}:{cid}"
         expires = now + float(grant.get("expires_in") or ACCESS_TOKEN_TTL_S)
         old = self._load(ref)
@@ -275,9 +281,11 @@ class HubSpotOAuthClient:
         return self._connection(ref, record)
 
     @staticmethod
-    def connection_id(mode: AuthMode, principal: str, hub_id: str, hubspot_user_id: str) -> str:
-        """One connection per (mode, person, portal, HubSpot user): the same person's account-level and user-level connections never share a record."""
-        return "hsc_" + hashlib.sha256(f"{mode.value}|{principal}|{hub_id}|{hubspot_user_id}".encode()).hexdigest()[:20]
+    def connection_id(mode: AuthMode, principal: str, hub_id: str, hubspot_user_id: str, tenant: str = "") -> str:
+        """One connection per (mode, tenant, person, portal, HubSpot user): the same person's account-level and user-level connections never share a
+        record, and neither do two tenants that happen to use the same principal id."""
+        tpart = f"|{tenant}" if tenant else ""
+        return "hsc_" + hashlib.sha256(f"{mode.value}|{principal}|{hub_id}|{hubspot_user_id}{tpart}".encode()).hexdigest()[:20]
 
     def _check_install(self, info: Mapping[str, Any]) -> Optional[Tuple[str, str]]:
         """Does the token the app returned match the app's declared mode, portal and required scopes? Returns (code, reason) or None."""
@@ -301,12 +309,12 @@ class HubSpotOAuthClient:
         return None
 
     # ── tokens ──────────────────────────────────────────────────────────────────────────────────────────────
-    def access_token(self, ref: CredentialRef, principal: str) -> str:
+    def access_token(self, ref: CredentialRef, principal: str, tenant: Optional[str] = None) -> str:
         """A bearer for THIS connection's person. Refreshes on the recorded time-to-live, never on a 401. Refuses a connection that is not
         ``principal``'s, one that needs reconnecting, and one that was revoked. There is no other credential to fall back to."""
         with self._ref_lock(ref):
             rec = self._load(ref)
-            self._bind(rec, ref, principal)
+            self._bind(rec, ref, principal, tenant)
             if rec.get("status") != STATUS_ACTIVE:
                 raise HubSpotAuthError("connection_not_active", f"the connection is {str(rec.get('status') or 'unknown').lower()}: reconnect")
             now = self._clock()
@@ -337,13 +345,13 @@ class HubSpotOAuthClient:
         return grant["access_token"]
 
     # ── revocation ──────────────────────────────────────────────────────────────────────────────────────────
-    def revoke(self, ref: CredentialRef, principal: str) -> RevocationResult:
+    def revoke(self, ref: CredentialRef, principal: str, tenant: Optional[str] = None) -> RevocationResult:
         """Delete the refresh token at HubSpot and drop the access token locally. HubSpot does NOT invalidate an access token it already issued, so
         ``residual_access_until`` says how long one could still be accepted (the recorded expiry of the last one). Idempotent: a refresh token HubSpot
         no longer knows is ``already_invalid``. The stored credential is NOT deleted here (the lifecycle does that after it has recorded this step)."""
         with self._ref_lock(ref):
             rec = self._load(ref)
-            self._bind(rec, ref, principal)
+            self._bind(rec, ref, principal, tenant)
             residual = self._residual(ref, rec)
             token = rec.get("refresh_token", "")
             with self._lock:
@@ -372,12 +380,12 @@ class HubSpotOAuthClient:
         rec = self._load(ref)
         return tuple(x for x in ((cached[0] if cached else ""), rec.get("refresh_token", "")) if x)
 
-    def delete_credential(self, ref: CredentialRef, principal: str) -> bool:
+    def delete_credential(self, ref: CredentialRef, principal: str, tenant: Optional[str] = None) -> bool:
         """Remove the stored credential (refresh token and metadata) and the in-memory access token. Returns True when nothing remains."""
         with self._ref_lock(ref):
             rec = self._load(ref)
             if rec:
-                self._bind(rec, ref, principal)
+                self._bind(rec, ref, principal, tenant)
             with self._lock:
                 self._access.pop(ref, None)
             deleter = getattr(self._resolver, "delete", None)
@@ -417,12 +425,15 @@ class HubSpotOAuthClient:
             raise HubSpotAuthError("store_cannot_persist", "this credential store cannot persist a refresh token: refusing to connect")
         put(ref, dict(record))
 
-    def _bind(self, rec: Mapping[str, str], ref: CredentialRef, principal: str) -> None:
-        """The record must be this person's, in this app's mode. A ref alone never grants access to someone else's token."""
+    def _bind(self, rec: Mapping[str, str], ref: CredentialRef, principal: str, tenant: Optional[str] = None) -> None:
+        """The record must be this person's, in this app's mode (and, when the caller names one, this tenant's). A ref alone never grants access to
+        someone else's token."""
         if not rec:
             raise HubSpotAuthError("connection_unknown", "no such connection")
         if not principal or rec.get("principal") != principal:
             raise HubSpotAuthError("connection_not_yours", "this connection belongs to another principal")
+        if tenant is not None and rec.get("tenant", "") != tenant:
+            raise HubSpotAuthError("connection_not_yours", "this connection belongs to another tenant")
         if rec.get("mode") != self.config.mode.value:
             raise HubSpotAuthError("mode_mismatch", "this connection was made under a different authorization mode")
 
@@ -431,9 +442,9 @@ class HubSpotOAuthClient:
                                  tenant=rec.get("tenant", ""), hub_id=rec.get("hub_id", ""), hubspot_user_id=rec.get("hubspot_user_id", ""),
                                  scopes=tuple((rec.get("scopes") or "").split()), status=rec.get("status", STATUS_ACTIVE))
 
-    def connection(self, ref: CredentialRef, principal: str) -> HubSpotConnection:
+    def connection(self, ref: CredentialRef, principal: str, tenant: Optional[str] = None) -> HubSpotConnection:
         rec = self._load(ref)
-        self._bind(rec, ref, principal)
+        self._bind(rec, ref, principal, tenant)
         return self._connection(ref, rec)
 
     def _secret(self) -> str:
@@ -451,7 +462,7 @@ class HubSpotOAuthClient:
     def _token_call(self, form: Mapping[str, str]) -> Dict[str, Any]:
         resp = self._post_form(OAUTH_TOKEN_URL, form)
         data = resp.json if isinstance(resp.json, dict) else {}
-        if resp.status >= 500:
+        if resp.status >= 500 or resp.status in (408, 429):          # rate-limited or unreachable: the SAME grant may be tried again; it is not a rejection of it
             raise HubSpotAuthError("token_endpoint_unavailable", f"HubSpot's token endpoint did not answer usably (HTTP {resp.status})", retryable=True)
         if resp.status >= 400 or data.get("error"):
             # 400 invalid_grant / BAD_REFRESH_TOKEN / BAD_AUTH_CODE: a rejection of this grant, final for it
@@ -507,8 +518,8 @@ class HubSpotAuth:
     def oauth(cls, client: HubSpotOAuthClient, connection: HubSpotConnection, *, agent: str = "") -> "HubSpotAuth":
         if connection.mode is not client.config.mode:
             raise HubSpotAuthError("mode_mismatch", "the connection and the OAuth client are different modes")
-        ref, principal = connection.ref, connection.principal
-        return cls(connection.identity(agent=agent), lambda: client.access_token(ref, principal), lambda: client.known_secrets(ref))
+        ref, principal, tenant = connection.ref, connection.principal, connection.tenant
+        return cls(connection.identity(agent=agent), lambda: client.access_token(ref, principal, tenant), lambda: client.known_secrets(ref))
 
     @classmethod
     def service_key(cls, resolver: SecretResolver, ref: CredentialRef, *, principal: str = "", tenant: str = "", hub_id: str = "", agent: str = "",
