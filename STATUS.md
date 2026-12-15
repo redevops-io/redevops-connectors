@@ -3,7 +3,7 @@
 | | |
 |---|---|
 | Maturity | alpha (reference SDK; fixture-tested) |
-| Version | 0.1.0 (`pyproject.toml`); tag `v0.1.0` |
+| Version | 0.1.2 (`pyproject.toml`); tags `v0.1.0`, `v0.1.1`, `v0.1.2` |
 | Last git activity | 2026-10-13 (`git log -1 --format=%cs`; clone is shallow) |
 | Activity | active: 37 commits between 2026-07-15 and 2026-10-15 (GitHub API) |
 | Distribution | not on PyPI; install from git or a local clone |

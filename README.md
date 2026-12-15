@@ -9,10 +9,10 @@
 (`chat.message.send`, `email.message.read`, ...) to and from a provider's API; it does not make governance decisions.
 
 **Who it's for.** Developers wiring a governed agent runtime to external providers. Its main consumer in this org is
-[`agentic-os`](https://github.com/redevops-io/agentic-os) (optional `connectors` and `projects` extras pin this repo at `v0.1.0`;
+[`agentic-os`](https://github.com/redevops-io/agentic-os) (optional `connectors` and `projects` extras pin this repo at `v0.1.2`;
 `agentic_os/integrations/live.py` imports it lazily).
 
-**Maturity: alpha.** Version 0.1.0, one tag (`v0.1.0`). Adapters run only against canned fixtures in this repo; no live
+**Maturity: alpha.** Version 0.1.2 (tags `v0.1.0`, `v0.1.1`, `v0.1.2`). Adapters run only against canned fixtures in this repo; no live
 provider call is made by the tests. See [STATUS.md](STATUS.md).
 
 **Ownership, overlap and support status.** Owned by ReDevOps. Status: **active** (last commit 2026-10-13; 37 commits in the

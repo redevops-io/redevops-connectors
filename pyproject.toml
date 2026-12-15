@@ -1,6 +1,6 @@
 [project]
 name = "redevops-connectors"
-version = "0.1.0"
+version = "0.1.2"
 description = "ReDevOps Integration Plane — the IntegrationAdapter connector SDK: one contract, many governed provider adapters (OAuth/credentials via SecretRef), fixtures + conformance."
 readme = "README.md"
 requires-python = ">=3.10"
