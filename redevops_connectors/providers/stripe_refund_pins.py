@@ -128,3 +128,18 @@ class SqlitePinStore:
     def delete(self, key: str) -> None:
         with contextlib.closing(self._conn()) as c, c:
             c.execute("DELETE FROM refund_pins WHERE key = ?", (key,))
+
+
+#: The exact store classes accepted as durable. Filled ONLY by ``_register_durable_store_type``, which this module calls once, for
+#: ``SqlitePinStore``. A subclass of it, or an in-memory store that merely sets ``durable = True``, is a different type and is refused
+#: (as in the enterprise adapter). The ephemeral test opt-out is the only other way to a usable store.
+_DURABLE_STORE_TYPES: set = set()
+
+
+def _register_durable_store_type(cls: type) -> type:
+    """Mark ``cls`` as a persistent pin store. The package uses it for ``SqlitePinStore`` and nothing else."""
+    _DURABLE_STORE_TYPES.add(cls)
+    return cls
+
+
+_register_durable_store_type(SqlitePinStore)

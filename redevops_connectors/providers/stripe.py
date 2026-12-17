@@ -68,10 +68,11 @@ from ..transport import Response, TransportTimeout
 from . import stripe_balance_core as _bal
 from . import stripe_refund_core as _rf
 from . import stripe_refund_pins as _pins
-from .stripe_refund_pins import InMemoryPinStore, SqlitePinStore, _running_in_production  # noqa: F401  (re-exported)
+from .stripe_refund_pins import InMemoryPinStore, SqlitePinStore, _DURABLE_STORE_TYPES, _running_in_production  # noqa: F401  (re-exported)
 from .stripe_refund_core import Refusal, refund_idempotency_key  # noqa: F401  (re-exported: the stable key a caller derives)
 
 _API = "https://api.stripe.com/v1/"
+META_ACTION = _rf.META_ACTION_ID
 _PAYOUT_ID = re.compile(r"po_[A-Za-z0-9_]{3,80}")
 _CLEARANCE_LIMIT, _STARTED_LIMIT = 256, 4096
 
@@ -221,7 +222,20 @@ class StripeAdapter(BaseAdapter):
             rec = self._pins.get(key)
         except Exception:  # noqa: BLE001
             return {"unreadable": True}
-        return dict(rec) if isinstance(rec, dict) else None
+        if rec is None:
+            return None
+        if not isinstance(rec, dict) or rec.get("state", "completed") != "completed":       # not a record this adapter wrote: unresolved, nothing known
+            return {"unreadable": True}
+        return dict(rec)
+
+    @staticmethod
+    def _tombstone_ok(rec: Mapping[str, Any]) -> bool:
+        """Is this completed record whole? A damaged one cannot say what was done: it is neither replayed nor used to refuse."""
+        f = rec.get("fields")
+        return (isinstance(rec.get("sig_hash"), str) and bool(rec["sig_hash"])
+                and isinstance(rec.get("charge_id"), str) and _rf.CHARGE_ID.fullmatch(rec["charge_id"]) is not None
+                and isinstance(rec.get("refund_id"), str) and _rf.REFUND_ID.fullmatch(rec["refund_id"]) is not None
+                and isinstance(rec.get("refund_status"), str) and isinstance(rec.get("reason"), str) and isinstance(f, dict))
 
     def _forget(self, key: str) -> None:
         """Stripe DEFINITELY refused the attempt this call just recorded (or it never left): drop that pin. Never used for a refund that
@@ -252,7 +266,9 @@ class StripeAdapter(BaseAdapter):
             return False
         if self._ephemeral:
             return True
-        return getattr(p, "durable", False) is True and callable(getattr(p, "put_if_absent", None)) and callable(getattr(p, "replace_if", None))
+        # EXACTLY a registered persistent class (SqlitePinStore): a subclass, or a double that sets durable = True, is refused
+        return (type(p) in _DURABLE_STORE_TYPES and getattr(p, "durable", False) is True
+                and callable(getattr(p, "put_if_absent", None)) and callable(getattr(p, "replace_if", None)))
 
     def _no_pin_store(self, cap: str, key: str = "") -> ProviderResult:
         reason = "pin_store_required" if self._pins is None else "pin_store_not_durable"
@@ -294,6 +310,8 @@ class StripeAdapter(BaseAdapter):
             if req.key in self._inflight:
                 return self._unknown(cap, "request_in_flight", "another call with this idempotency key is still running", key=req.key)
             prior = self._record(req.key)
+            if prior is not None and prior.get("state") == "completed" and not self._tombstone_ok(prior):
+                return self._refuse(cap, "completed_record_corrupt", "the completed record of this key is damaged: a person must reconcile it", prior=True, key=req.key)
             if prior is not None and prior.get("state") != "completed":      # a completed record needs no probe: it is final
                 gate = self._gate(cap, req, prior)
                 if gate is not None:
@@ -351,7 +369,14 @@ class StripeAdapter(BaseAdapter):
                 return self._res(cap, False, _rf.NOT_APPLIED, "idempotency_key_reuse", object_id=str(done.get("refund_id") or ""),
                                  error="validation_failed: idempotency_key_reuse: this key already completed a different refund request (another charge, amount, currency or reason)",
                                  extra={"idempotency_key": key, "existing_refund_id": done.get("refund_id")})
-            return self._refund_result(cap, dict(done.get("fields") or {}, id=done.get("refund_id"), status=done.get("refund_status")), key, replayed=True)
+            raw = dict(done.get("fields") or {}, id=done.get("refund_id"), status=done.get("refund_status"))
+            if done.get("refund_status") in _rf.IN_PROGRESS:                       # not settled yet: ask Stripe again, and settle the record when it says so
+                fresh = self._read_refund(done["refund_id"], key, charge_id)
+                if fresh is not None and fresh.get("status") != done.get("refund_status"):
+                    raw = fresh
+                    if fresh.get("status") in (_rf.SETTLED, *_rf.DEAD, *_rf.IN_PROGRESS):
+                        self._complete(key, sig=sig, charge_id=charge_id, req=req, refund=fresh, sent_at=done.get("sent_at"))
+            return self._refund_result(cap, raw, key, replayed=True)
         if pending is not None and self._differs(pending, req, charge_id):
             return self._refuse(cap, "request_changed", "this request differs from the earlier attempt with this key (another charge, amount, currency or reason)", prior=True, key=key)
         # 2. Stripe is the second memory: a refund that already carries this key is returned, never duplicated
@@ -364,7 +389,13 @@ class StripeAdapter(BaseAdapter):
                                  extra={"refund_ids": [h["id"] for h in hits]})
         if hits:
             found = hits[0]
-            if _md(found).get(_rf.META_REQUEST_SIG) != sig or found.get("charge") != charge_id or not _rf.same_reason(found.get("reason"), req.reason):
+            # a refund in Stripe's list is matched on what Stripe stores (key, charge, currency, signature, action), NEVER on the reason: a refund
+            # made by the enterprise adapter sends none. The reason stays pinned in this adapter's own records.
+            fmd = _md(found)
+            fcur = found.get("currency")
+            if (fmd.get(_rf.META_REQUEST_SIG) != sig or found.get("charge") != charge_id
+                    or not (isinstance(fcur, str) and fcur.lower() == req.currency)
+                    or (META_ACTION in fmd and fmd[META_ACTION] != req.action_id)):
                 return self._res(cap, False, _rf.NOT_APPLIED, "idempotency_key_reuse", object_id=str(found["id"]),
                                  error="validation_failed: idempotency_key_reuse: a refund already exists for this key and a different request",
                                  extra={"idempotency_key": key, "existing_refund_id": found["id"]})
@@ -437,6 +468,16 @@ class StripeAdapter(BaseAdapter):
         why = "answer_does_not_match_request" if status == 200 else ("idempotency_error" if etype == "idempotency_error" else f"http_{status}")
         return self._unknown(cap, why, f"HTTP {status}: the refund may or may not have been applied; probe before anything else", key=key,
                              extra=dict(extra, http_status=status))
+
+    def _read_refund(self, refund_id: str, key: str, charge_id: str) -> Optional[Dict[str, Any]]:
+        """Re-read ONE refund (GET only). Returned only if it is that refund, still carries this key and belongs to this charge, and
+        has a status this adapter knows; anything else (unreadable, another refund, no key) is ``None`` and the recorded state stands."""
+        st, data, err = self._get_safe(f"refunds/{path_segment(refund_id)}")
+        if (err or st != 200 or not isinstance(data, dict) or data.get("id") != refund_id or data.get("charge") != charge_id
+                or _md(data).get(_rf.META_IDEMPOTENCY_KEY) != key
+                or data.get("status") not in (_rf.SETTLED, *_rf.DEAD, *_rf.IN_PROGRESS)):
+            return None
+        return data
 
     @staticmethod
     def _matches_request(data: Any, charge_id: str, amount: int, req) -> bool:
@@ -529,7 +570,7 @@ class StripeAdapter(BaseAdapter):
                     return inconclusive("read_failed", err or "the payment intent does not name its charge", idempotency_key=key, refunds=[summary])
                 charge_id = latest
             sig = _rf.request_signature(charge_id, rr.amount, rr.currency, rr.full)
-        if sig and (_md(found).get(_rf.META_REQUEST_SIG) != sig or found.get("charge") != charge_id or not _rf.same_reason(found.get("reason"), rr.reason)):
+        if sig and (_md(found).get(_rf.META_REQUEST_SIG) != sig or found.get("charge") != charge_id):
             return inconclusive("key_reused_for_different_request", "a refund carries this key but another request's signature",
                                 idempotency_key=key, refunds=[summary])
         base = {"idempotency_key": key, "complete": True, "scanned": len(rows), "refunds": [summary], "refund_status": found.get("status")}
@@ -540,7 +581,7 @@ class StripeAdapter(BaseAdapter):
         res = self._refund_result(cap, found, key, replayed=True)
         if res.data["outcome"] != _rf.UNKNOWN:                       # the refund exists: nothing is unresolved any more, and the key is finished
             known = self._record(key) or {}
-            if known.get("state") != "completed":
+            if known.get("state") != "completed" or known.get("refund_status") != found.get("status"):      # also settles a pending record
                 self._complete(key, sig=sig, charge_id=charge_id, req=rr, refund=found, sent_at=known.get("sent_at"))
         return self._res(cap, res.ok, res.data["outcome"], "refund_for_key", object_id=res.provider_object_id,
                          error=res.error, extra=dict(base, verdict="found"))
