@@ -11,5 +11,7 @@
   "paid": true,
   "payment_intent": "pi_TEST789",
   "refunded": false,
-  "status": "succeeded"
+  "status": "succeeded",
+  "disputed": false,
+  "dispute": null
 }

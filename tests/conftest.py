@@ -37,3 +37,10 @@ def slack_transport() -> FakeTransport:
     t.route("GET", "conversations.history", Response(200, json=load("conversations_history.json")))
     t.route("POST", "oauth.v2.access", Response(200, json=load("oauth_token.json")))
     return t
+
+
+@pytest.fixture(autouse=True)
+def _explicit_test_profile(monkeypatch):
+    """The in-memory refund pin store opt-out (ephemeral_pins_for_tests) exists only under an EXPLICIT test profile: an unset
+    profile counts as production. The suite runs under the explicit one; tests of the production rules unset or change it."""
+    monkeypatch.setenv("AGENTIC_OS_PROFILE", "test")
