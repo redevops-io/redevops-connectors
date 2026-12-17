@@ -49,6 +49,7 @@ def test_new_capabilities_are_tier1_read_only_and_old_ones_unchanged(resolver):
     assert not caps["billing.payout.read"].write and caps["billing.payout.read"].tier == 1
     assert not caps["billing.balance_transaction.list"].write and caps["billing.balance_transaction.list"].tier == 1
     assert caps["billing.refund.execute"].tier == 4 and caps["billing.charge.find"].tier == 1
+    assert caps["billing.refund.probe"].tier == 1 and not caps["billing.refund.probe"].write   # new, read-only (E2b)
 
 
 def test_payout_retrieve_and_list(resolver):
@@ -126,10 +127,17 @@ def test_id_is_one_path_segment(resolver):
 def test_observe_a_payout_and_conformance_still_passes(resolver):
     t = _t()
     t.route("GET", "/v1/balance", Response(200, json=_load("balance.json")))
-    t.route("POST", "/v1/refunds", Response(200, json=_load("refund_created.json")))
-    t.route("GET", "/v1/refunds/re_TEST456", Response(200, json=_load("refund_get.json")))
+    # the refund leg of the conformance probe runs against a stateful fake Stripe (it echoes the refund's metadata, as Stripe does)
+    from _stripe_fake import FakeStripe
+    fake = FakeStripe()
+    _inner = t.request
+
+    def routed(method, url, **kw):
+        return fake.request(method, url, **kw) if ("/v1/refunds" in url or "/v1/charges/" in url) else _inner(method, url, **kw)
+    t.request = routed
     a = _a(t, resolver)
     assert a.observe("po_FX0001").found and not a.observe("po_NOPE").found
-    probe = ConformanceProbe(write_capability="billing.refund.execute", write_request={"charge": "ch_TEST123"},
-                             observe_ref="re_TEST456")
+    probe = ConformanceProbe(write_capability="billing.refund.execute", write_request={  # hardened (E2b): an explicit amount, currency and key; a bare {"charge": ...} is refused
+        "charge": "ch_TEST123", "amount": 1099, "currency": "usd", "idempotency_key": "test-key-for-conformance"},
+                             observe_ref="re_FAKE0001")
     assert run_conformance(a, probe=probe, resolver=resolver).passed
