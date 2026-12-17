@@ -40,7 +40,8 @@ def transport():
 
 
 def _adapter(transport, resolver):
-    return StripeAdapter(transport=transport, resolver=resolver, credential_ref="stripe:key")
+    # the refund path needs a pin store; the in-memory one is the explicit TEST-ONLY opt-out
+    return StripeAdapter(transport=transport, resolver=resolver, credential_ref="stripe:key", ephemeral_pins_for_tests=True)
 
 
 def test_connect_verifies_the_key_via_balance(transport, resolver):
@@ -63,8 +64,9 @@ def test_charge_find_returns_the_charge(transport, resolver):
 # (Stripe then refunds the WHOLE charge), no idempotency key, and a timeout answered with retryable=True. Those requests are
 # now refused or reported as UNKNOWN, so each test states the intent and sends an explicit amount, currency and key. The
 # full rule set, the fake Stripe and the mutation-style tests live in tests/test_stripe_refund_hardening.py.
-KEY = "test-key-not-a-secret"
-REFUND = {"charge": "ch_TEST123", "amount": 1099, "currency": "usd", "idempotency_key": KEY}
+from redevops_connectors.providers.stripe_refund_core import refund_idempotency_key
+KEY = refund_idempotency_key("mission-1", "action-1")           # derived from the mission and the action, not chosen by a caller
+REFUND = {"charge": "ch_TEST123", "amount": 1099, "currency": "usd", "mission_id": "mission-1", "action_id": "action-1"}
 
 
 def _refund(adapter, **over):
@@ -98,7 +100,7 @@ def test_refund_is_form_encoded_not_json(stripe, resolver):
 
 def test_refund_by_payment_intent(stripe, resolver):
     r = _adapter(stripe, resolver).execute(
-        "billing.refund.execute", {"payment_intent": "pi_TEST789", "amount": 1099, "currency": "usd", "idempotency_key": KEY},
+        "billing.refund.execute", {"payment_intent": "pi_TEST789", "amount": 1099, "currency": "usd", "mission_id": "mission-1", "action_id": "action-1"},
         envelope=object())
     assert r.ok
     # the payment intent is resolved to its charge, and the refund is sent against THAT charge (never as payment_intent=)

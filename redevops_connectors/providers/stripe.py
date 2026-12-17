@@ -18,15 +18,19 @@ Capabilities:
     than returned empty. Normalisation lives in :mod:`.stripe_balance_core` (shared, byte-identical with agentic-os).
   * ``billing.refund.execute`` (tier 4, write) — refund a charge (or the charge of a payment intent), FAIL-CLOSED
     (``POST /v1/refunds``; see :mod:`.stripe_refund_core` for the rules). The request must carry an explicit integer
-    ``amount`` (minor units) OR ``full_refund=True``, an explicit ``currency`` equal to the charge's, and an
-    ``idempotency_key`` (derive it with :func:`.stripe_refund_core.refund_idempotency_key`). A full refund is sent as an
-    EXPLICIT amount, never as an omitted one (Stripe reads a missing amount as "the whole charge"). The charge is read first
-    and a disputed, uncaptured, unsuccessful or fully refunded charge, a currency mismatch or an amount above what remains
-    is refused with nothing sent. The refund list of the charge is read before EVERY send, and a refund that already
-    carries this key is returned, never duplicated. The result's ``data["outcome"]`` is ``applied`` (a succeeded refund),
-    ``not_applied``, ``unknown`` (a timeout, 5xx, 429, redirect, 409 or ambiguous answer; the caller must probe) or
-    ``pending`` / ``failed`` (a refund exists but is not settled); ``retryable`` is ALWAYS False. Returns a refund whose id is
-    ``re_…``, the handle re-observed via ``GET /v1/refunds/{id}``.
+    ``amount`` (minor units) OR ``full_refund=True`` and an explicit ``currency`` equal to the charge's, plus the ``mission_id``
+    and ``action_id`` it belongs to: the idempotency key is DERIVED from them (:func:`.stripe_refund_core.refund_idempotency_key`),
+    and a caller-supplied ``idempotency_key`` is accepted only if it equals the derived one, so a fresh key per retry is
+    impossible. A full refund is sent as an EXPLICIT amount, never as an omitted one (Stripe reads a missing amount as "the
+    whole charge"). The attempt is recorded in the adapter's PIN STORE before it can reach Stripe (mandatory: construct the
+    adapter with ``pin_store=SqlitePinStore(path)``; ``ephemeral_pins_for_tests=True`` is a test-only opt-out refused in a
+    production profile). The charge is read first and a disputed, uncaptured, unsuccessful or fully refunded charge, a currency
+    mismatch or an amount above what remains is refused with nothing sent. The refund list of the charge is read before EVERY
+    send, and a refund that already carries this key is returned, never duplicated. The result's ``data["outcome"]`` is
+    ``applied`` (a succeeded refund), ``not_applied``, ``unknown`` (a timeout, 5xx, 429, redirect, 409 or ambiguous answer, or
+    any refusal while an earlier attempt with this key is on record; the caller must probe and reconcile) or ``pending`` /
+    ``failed`` (a refund exists but is not settled); ``retryable`` is ALWAYS False. Returns a refund whose id is ``re_…``, the
+    handle re-observed via ``GET /v1/refunds/{id}``.
   * ``billing.refund.probe`` (tier 1, read) — look the refund for a key up in the charge's refund list by the metadata the
     adapter wrote (the FULL idempotency key and, when the request is given, its signature). Verdict ``found``, ``absent``
     (the complete list holds none; a single-use ``probe_token`` is returned that lets ``billing.refund.execute`` re-send the
@@ -47,6 +51,7 @@ import threading
 import time
 import urllib.parse
 import uuid
+from collections import OrderedDict
 from typing import Any, Dict, Mapping, Optional, Tuple
 
 from ..base_url import path_segment
@@ -61,10 +66,13 @@ from ..adapter import (
 from ..transport import Response, TransportTimeout
 from . import stripe_balance_core as _bal
 from . import stripe_refund_core as _rf
+from . import stripe_refund_pins as _pins
+from .stripe_refund_pins import InMemoryPinStore, SqlitePinStore  # noqa: F401  (re-exported)
 from .stripe_refund_core import Refusal, refund_idempotency_key  # noqa: F401  (re-exported: the stable key a caller derives)
 
 _API = "https://api.stripe.com/v1/"
-_PAYOUT_ID = re.compile(r"^po_[A-Za-z0-9_]{3,80}$")
+_PAYOUT_ID = re.compile(r"po_[A-Za-z0-9_]{3,80}")
+_CLEARANCE_LIMIT, _STARTED_LIMIT = 256, 4096
 
 
 class _ListFailed(Exception):
@@ -74,15 +82,28 @@ class _ListFailed(Exception):
 class StripeAdapter(BaseAdapter):
     provider = "stripe"
 
-    def __init__(self, *, transport, resolver, credential_ref="", clock=time.time) -> None:
+    def __init__(self, *, transport, resolver, credential_ref="", clock=time.time, pin_store: Any = None,
+                 ephemeral_pins_for_tests: bool = False) -> None:
         super().__init__(transport=transport, resolver=resolver, credential_ref=credential_ref)
         self._clock = clock
+        # A pin store is MANDATORY for any refund send (see stripe_refund_pins): the attempt is recorded there BEFORE it can reach
+        # Stripe, mandatory for any non-test adapter. Without one this adapter still READS (charges, payouts, balance
+        # transactions, the refund probe) but billing.refund.execute refuses to send. ``ephemeral_pins_for_tests=True`` is the
+        # explicit test-only opt-out (an in-memory store lost on restart); it is refused in a production profile.
+        if ephemeral_pins_for_tests:
+            if pin_store is not None:
+                raise ValueError("give a pin_store OR ephemeral_pins_for_tests=True, not both")
+            if _pins.running_in_production():
+                raise ValueError("ephemeral_pins_for_tests is a test-only opt-out and is refused in a production profile: pass a durable pin_store (SqlitePinStore)")
+            pin_store = _pins.InMemoryPinStore()
+        self._pins = pin_store
         self._lock = threading.RLock()
-        # Refund state, in memory ONLY. A restart forgets it; what survives a restart is Stripe-side: the refund list is read
-        # for the key before every send (see _refund_flow) and Stripe's own 24 h idempotency replay.
-        self._inflight: set = set()           # keys being sent right now: a second concurrent call is refused
-        self._unresolved: Dict[str, Dict[str, Any]] = {}   # key -> an ambiguous attempt: no re-send until probed
-        self._clearances: Dict[str, Tuple[str, str, str]] = {}   # key -> (token, target kind, target id) of an ABSENT probe
+        # In memory only (lost on restart, which is safe: a token is only ever an extra step): keys being sent right now, the probe
+        # tokens that clear ONE re-send, and when a send last started per key. All bounded.
+        self._inflight: set = set()
+        self._clearances: "OrderedDict[str, Tuple[str, str, str]]" = OrderedDict()
+        self._started: "OrderedDict[str, int]" = OrderedDict()
+        self._epoch = 0
 
     def capabilities(self) -> Tuple[Capability, ...]:
         return (
@@ -99,6 +120,16 @@ class StripeAdapter(BaseAdapter):
         if err or status >= 400:
             return ConnectionState(provider=self.provider, connected=False,
                                    detail=err or _error(data)[1] or "auth failed")
+        # the refund path READS charges, payment intents and refunds before it writes: a key without those read scopes would connect
+        # "healthy" and fail at refund time, so say so now (a 401/403 on a one-row list is a missing permission)
+        missing = []
+        for res in ("charges", "payment_intents", "refunds"):
+            st, _d, e = self._get(f"{res}?limit=1", credential_ref=credential_ref, extra_headers=_version_header())
+            if not e and st in (401, 403):
+                missing.append(res)
+        if missing:
+            return ConnectionState(provider=self.provider, connected=False,
+                                   detail=f"the key cannot read {', '.join(missing)}: refunds read the charge, its payment intent and its refund list before sending")
         return ConnectionState(provider=self.provider, connected=True,
                                detail="livemode" if data.get("livemode") else "testmode")
 
@@ -137,7 +168,7 @@ class StripeAdapter(BaseAdapter):
 
         return ProviderResult(ok=False, capability=capability.name, error="unhandled capability")
 
-    # ── refunds: fail-closed (rules in stripe_refund_core) ────────────────────────────────────────────────
+    # ── refunds: fail-closed (rules in stripe_refund_core, write-ahead pins in stripe_refund_pins) ───────────────────────
     # Every result carries data["outcome"], data["reason"] and data["retryable"] (always False); ProviderResult.retryable is
     # always False for a refund. ok is True only for a SUCCEEDED refund.
 
@@ -149,11 +180,12 @@ class StripeAdapter(BaseAdapter):
 
     def _refuse(self, cap: str, reason: str, detail: str, *, prior: bool = False, key: str = "",
                 extra: Optional[Mapping[str, Any]] = None) -> ProviderResult:
-        """Nothing was sent by this call. When an EARLIER attempt with this key was ambiguous, a refusal is UNKNOWN, not
-        NOT_APPLIED: that attempt may have applied, and a caller must not read "not applied" into it."""
+        """Nothing was sent by this call. When an EARLIER attempt with this key is on record (a pin), a refusal is UNKNOWN, not
+        NOT_APPLIED: that attempt may have applied (and the refund list may lag), and a caller must not read "not applied"
+        into it. It needs reconciliation."""
         e = dict(extra or {}, idempotency_key=key, earlier_attempt_unresolved=prior)
         if prior:
-            return self._res(cap, False, _rf.UNKNOWN, reason, error=f"outcome_unknown: {reason}: {_bal.clean_text(detail)}", extra=e)
+            return self._res(cap, False, _rf.UNKNOWN, reason, error=f"outcome_unknown: {reason}: {_bal.clean_text(detail)}; an earlier attempt with this key is on record and needs reconciliation", extra=e)
         return self._res(cap, False, _rf.NOT_APPLIED, reason, error=f"validation_failed: {reason}: {_bal.clean_text(detail)}", extra=e)
 
     def _unknown(self, cap: str, reason: str, detail: str, *, key: str, extra: Optional[Mapping[str, Any]] = None) -> ProviderResult:
@@ -176,12 +208,36 @@ class StripeAdapter(BaseAdapter):
         return self._res(cap, False, _rf.UNKNOWN, "unrecognised_refund_status", object_id=rid, extra=extra,
                          error=f"outcome_unknown: refund {rid} has an unrecognised status")
 
+    # -- the pin (write-ahead record of an attempt) --
+    def _record(self, key: str) -> Optional[Dict[str, Any]]:
+        """The pin of an earlier, unresolved attempt with this key. A store that cannot be read is an unresolved attempt about
+        which nothing is known (fail closed)."""
+        try:
+            rec = self._pins.get(key)
+        except Exception:  # noqa: BLE001
+            return {"unreadable": True}
+        return dict(rec) if isinstance(rec, dict) else None
+
+    def _forget(self, key: str) -> None:
+        """The key's outcome is known (a refund exists, or Stripe definitely refused): drop the pin. A pin that stays only makes the
+        next call more careful."""
+        try:
+            self._pins.delete(key)
+        except Exception:  # noqa: BLE001
+            pass
+
+    def _no_pin_store(self, cap: str, key: str = "") -> ProviderResult:
+        return self._res(cap, False, _rf.NOT_APPLIED, "pin_store_required", extra={"idempotency_key": key},
+                         error="validation_failed: pin_store_required: refunds need a durable pin_store (SqlitePinStore): without one an attempt could "
+                               "be forgotten by a restart and its key re-used with another request; nothing was sent")
+
     def _refund(self, cap: str, request: Mapping[str, Any]) -> ProviderResult:
+        if self._pins is None:                                      # no durable record, no refund path: before anything else
+            return self._no_pin_store(cap)
         try:
             req = _rf.validate_refund_request(request)
         except Refusal as e:
-            raw_key = request.get("idempotency_key")
-            return self._refuse(cap, e.reason, e.detail, key=raw_key if isinstance(raw_key, str) and _rf.IDEMPOTENCY_KEY.fullmatch(raw_key) else "")
+            return self._refuse(cap, e.reason, e.detail)
         try:
             self._bearer()
         except Refusal as e:
@@ -189,7 +245,7 @@ class StripeAdapter(BaseAdapter):
         with self._lock:
             if req.key in self._inflight:
                 return self._unknown(cap, "request_in_flight", "another call with this idempotency key is still running", key=req.key)
-            prior = self._unresolved.get(req.key)
+            prior = self._record(req.key)
             if prior is not None:
                 gate = self._gate(cap, req, prior)
                 if gate is not None:
@@ -202,14 +258,20 @@ class StripeAdapter(BaseAdapter):
                 self._inflight.discard(req.key)
 
     def _gate(self, cap: str, req, prior: Mapping[str, Any]) -> Optional[ProviderResult]:
-        """An earlier attempt with this key was ambiguous. Re-sending needs: the SAME request, a probe token issued by an ABSENT,
-        complete probe of this key and target (single use), and Stripe's idempotency window still open."""
+        """An earlier attempt with this key is on record. Re-sending needs: the SAME request as the pinned one, a probe token issued
+        by an ABSENT, complete probe of this key and target AFTER that attempt ended (single use; any send since discards it), and
+        Stripe's idempotency window still open (measured from the pinned time of the first attempt)."""
+        if prior.get("unreadable"):
+            return self._unknown(cap, "pin_store_unreadable", "the record of earlier attempts could not be read: reconcile before any send", key=req.key)
         clearance = self._clearances.pop(req.key, None)            # single use, whatever happens next
-        if req.sig != prior["sig"]:
+        if req.sig != prior.get("sig_hash"):
             return self._unknown(cap, "request_changed", "an earlier attempt with this key is unresolved and this request differs from it", key=req.key)
         if not (req.probe_token and clearance and clearance == (req.probe_token, req.target_kind, req.target_id)):
             return self._unknown(cap, "probe_required", "an earlier attempt with this key is unresolved: run billing.refund.probe and retry with its probe_token", key=req.key)
-        if self._clock() - prior["sent_at"] >= _rf.IDEMPOTENCY_WINDOW_S:
+        sent_at = prior.get("sent_at")
+        if not isinstance(sent_at, (int, float)) or isinstance(sent_at, bool):
+            return self._unknown(cap, "dispatch_time_unknown", "the time of the first attempt is not on record, so the idempotency window cannot be checked", key=req.key)
+        if self._clock() - float(sent_at) >= _rf.IDEMPOTENCY_WINDOW_S:
             return self._unknown(cap, "idempotency_window_elapsed", "Stripe no longer de-duplicates this key: a person must reconcile it", key=req.key)
         return None
 
@@ -224,26 +286,27 @@ class StripeAdapter(BaseAdapter):
             if err or st != 200 or pi.get("id") != req.target_id or pi.get("status") != "succeeded" or not (isinstance(latest, str) and _rf.CHARGE_ID.fullmatch(latest)):
                 return self._refuse(cap, "payment_intent_unusable", err or "the payment intent is unreadable, not succeeded, or does not name its charge as an id", prior=was, key=key)
             charge_id = latest
-        # 2. Stripe is the memory: a refund that already carries this key is returned, never duplicated (survives a restart)
+        # 2. Stripe is the second memory: a refund that already carries this key is returned, never duplicated
         refunds, problem = self._list_refunds("charge", charge_id)
         if refunds is None:
-            return self._unknown(cap, "precheck_lookup_failed", f"the refund list could not be read completely ({problem}); nothing was sent by this call", key=key)
-        hits = [r for r in refunds if (r.get("metadata") or {}).get(_rf.META_IDEMPOTENCY_KEY) == key]
+            return self._refuse(cap, "precheck_lookup_failed", f"the refund list could not be read completely ({problem}); nothing was sent", prior=was, key=key)
+        hits = [r for r in refunds if _md(r).get(_rf.META_IDEMPOTENCY_KEY) == key]
         if len(hits) > 1:
             return self._unknown(cap, "several_refunds_for_key", f"{len(hits)} refunds carry this key", key=key,
                                  extra={"refund_ids": [h["id"] for h in hits]})
         if hits:
             found = hits[0]
-            if (found.get("metadata") or {}).get(_rf.META_REQUEST_SIG) != req.sig or found.get("charge") != charge_id:
+            if _md(found).get(_rf.META_REQUEST_SIG) != req.sig or found.get("charge") != charge_id:
                 return self._res(cap, False, _rf.NOT_APPLIED, "idempotency_key_reuse", object_id=str(found["id"]),
                                  error="validation_failed: idempotency_key_reuse: a refund already exists for this key and a different request",
                                  extra={"idempotency_key": key, "existing_refund_id": found["id"]})
             if not req.full and found.get("amount") != req.amount:
                 return self._unknown(cap, "found_refund_differs", "the refund found for this key has another amount than requested", key=key,
                                      extra={"existing_refund_id": found["id"]})
-            with self._lock:
-                self._unresolved.pop(key, None)
-            return self._refund_result(cap, found, key, replayed=True)
+            res = self._refund_result(cap, found, key, replayed=True)
+            if res.data["outcome"] != _rf.UNKNOWN:
+                self._forget(key)
+            return res
         # 3. the charge, and what it still allows
         st, ch, err = self._get_safe(f"charges/{path_segment(charge_id)}")
         if err or st != 200 or not isinstance(ch, dict):
@@ -257,39 +320,49 @@ class StripeAdapter(BaseAdapter):
                 raise Refusal("amount_exceeds_remaining", f"{amount} requested but only {remaining} remains refundable")
             if req.currency in _rf.THREE_DECIMAL and amount % 10:
                 raise Refusal("amount_not_valid_for_currency", f"{req.currency} is a three-decimal currency: Stripe wants a multiple of 10")
-            if was and amount != prior["amount"]:
+            if was and amount != prior.get("amount"):
                 raise Refusal("amount_changed", "the amount to send differs from the earlier unresolved attempt")
         except Refusal as e:
             return self._refuse(cap, e.reason, e.detail, prior=was, key=key)
-        # 4. send: SAME key, explicit amount, our metadata
+        # 4. write-ahead: the attempt is on record BEFORE it can reach Stripe; no record, no send
         params: Dict[str, Any] = {"charge": charge_id, "amount": amount}
         if req.reason:
             params["reason"] = req.reason
         for k, v in _rf.metadata_for(req).items():
             params[f"metadata[{k}]"] = v
-        with self._lock:
-            self._unresolved[key] = {"sig": req.sig, "amount": amount, "charge_id": charge_id,
-                                     "sent_at": prior["sent_at"] if was else self._clock()}
+        pin = {"sent_at": prior["sent_at"] if was and isinstance(prior.get("sent_at"), (int, float)) else self._clock(),
+               "sig_hash": req.sig, "charge_id": charge_id, "target_kind": req.target_kind, "target_id": req.target_id, "amount": amount}
+        try:
+            self._pins.put(key, pin)
+        except Exception:  # noqa: BLE001
+            return self._refuse(cap, "pin_store_failed", "the attempt could not be recorded durably; nothing was sent", prior=was, key=key)
+        with self._lock:                                            # any token minted before this send no longer proves anything
+            self._clearances.pop(key, None)
+            self._epoch += 1
+            self._started[key] = self._epoch
+            self._started.move_to_end(key)
+            while len(self._started) > _STARTED_LIMIT:
+                self._started.popitem(last=False)
+        # 5. send: SAME key, explicit amount, our metadata
         try:
             status, data, err = self._post_refund(params, key)
-        except Refusal as e:                                        # failed before sending: nothing is unresolved
-            with self._lock:
-                if not was:
-                    self._unresolved.pop(key, None)
+        except Refusal as e:                                        # failed before sending: nothing is unresolved by THIS call
+            if not was:
+                self._forget(key)
             return self._refuse(cap, e.reason, e.detail, prior=was, key=key)
         extra = {"charge": charge_id, "amount": amount, "currency": req.currency}
         if err:
             return self._unknown(cap, "no_answer", f"{err}: the refund may or may not have been applied; probe before anything else", key=key, extra=extra)
         etype, emsg = _error(data)
         if status == 200 and self._matches_request(data, charge_id, amount, req):
-            with self._lock:
-                self._unresolved.pop(key, None)
-            return self._refund_result(cap, data, key, replayed=False)
-        if status in _rf.DEFINITE_REJECTION_STATUSES and etype != "idempotency_error":
+            res = self._refund_result(cap, data, key, replayed=False)
+            if res.data["outcome"] != _rf.UNKNOWN:
+                self._forget(key)
+            return res
+        if status in _rf.DEFINITE_REJECTION_STATUSES and etype and etype != "idempotency_error":     # a parsed Stripe error object, not a proxy's page
             if was:                                                 # the earlier attempt may still have applied
                 return self._unknown(cap, "rejected_after_unresolved_attempt", f"HTTP {status}: {emsg}", key=key, extra=extra)
-            with self._lock:
-                self._unresolved.pop(key, None)
+            self._forget(key)
             return self._res(cap, False, _rf.NOT_APPLIED, "rejected_by_provider", extra=dict(extra, idempotency_key=key, http_status=status),
                              error=f"rejected: {_bal.clean_text(emsg) or 'refund failed'}")
         why = "answer_does_not_match_request" if status == 200 else ("idempotency_error" if etype == "idempotency_error" else f"http_{status}")
@@ -300,11 +373,11 @@ class StripeAdapter(BaseAdapter):
     def _matches_request(data: Any, charge_id: str, amount: int, req) -> bool:
         if not isinstance(data, dict):
             return False
-        rid, md, cur = data.get("id"), data.get("metadata"), data.get("currency")
+        rid, cur = data.get("id"), data.get("currency")
         return (isinstance(rid, str) and _rf.REFUND_ID.fullmatch(rid) is not None and data.get("charge") == charge_id
                 and _rf.is_int(data.get("amount")) and data["amount"] == amount
                 and isinstance(cur, str) and cur.lower() == req.currency
-                and isinstance(md, dict) and md.get(_rf.META_IDEMPOTENCY_KEY) == req.key)
+                and _md(data).get(_rf.META_IDEMPOTENCY_KEY) == req.key)
 
     def _list_refunds(self, param: str, value: str):
         """Every refund of a charge (or payment intent), paged to the END (``has_more`` honoured). Returns ``(rows, "")`` only for a
@@ -333,37 +406,62 @@ class StripeAdapter(BaseAdapter):
         return None, "more refunds than the page budget"
 
     def _probe(self, cap: str, request: Mapping[str, Any]) -> ProviderResult:
-        """Look the refund for a key up at Stripe (GET only). Matches on the FULL key and, when the request is given, its signature."""
+        """Look the refund for a key up at Stripe (GET only). Matches on the FULL key. Give the request (amount or full_refund, currency)
+        to also check the refund is the one that request describes; without it a refund found by key is ``found_unverified`` and
+        never ok."""
         def inconclusive(reason: str, detail: str, **extra: Any) -> ProviderResult:
             res = self._res(cap, False, "inconclusive", reason, error=f"inconclusive: {reason}: {_bal.clean_text(detail)}",
                             extra=dict(verdict="inconclusive", **extra))
             return ProviderResult(ok=False, capability=cap, data=res.data, error=res.error, retryable=reason == "read_failed")
         try:
-            key = _rf.validate_idempotency_key(request.get("idempotency_key"))
             kind, target = _rf.validate_target(request)
-            sig = _rf.validate_refund_request(request).sig if any(k in request for k in ("amount", "full_refund", "currency")) else ""
+            if any(k in request for k in ("amount", "full_refund", "currency")):
+                rr = _rf.validate_refund_request(request)
+                key, sig = rr.key, rr.sig
+            elif "mission_id" in request or "action_id" in request:
+                _m, _a, key = _rf.validate_identity(request)
+                sig = ""
+            else:
+                key, sig = _rf.validate_idempotency_key(request.get("idempotency_key")), ""
         except Refusal as e:
             return self._res(cap, False, _rf.NOT_APPLIED, e.reason, error=f"validation_failed: {e.reason}: {e.detail}", extra={"verdict": "inconclusive"})
+        with self._lock:
+            if key in self._inflight:
+                return inconclusive("request_in_flight", "a send with this key is in flight: probe after it has finished", idempotency_key=key)
+            epoch = self._started.get(key, 0)
         rows, problem = self._list_refunds(kind, target)
         if rows is None:
             return inconclusive("read_failed", problem, idempotency_key=key)
-        hits = [r for r in rows if (r.get("metadata") or {}).get(_rf.META_IDEMPOTENCY_KEY) == key]
+        hits = [r for r in rows if _md(r).get(_rf.META_IDEMPOTENCY_KEY) == key]
         if len(hits) > 1:
             return inconclusive("several_refunds_for_key", f"{len(hits)} refunds carry this key", idempotency_key=key,
                                 refunds=[_rf.refund_summary(h) for h in hits])
         if not hits:
-            token = uuid.uuid4().hex
             with self._lock:
+                if key in self._inflight or self._started.get(key, 0) != epoch:      # a send started or ran while this list was read
+                    return inconclusive("attempt_during_probe", "a send with this key ran while the list was being read: probe again", idempotency_key=key)
+                token = uuid.uuid4().hex
                 self._clearances[key] = (token, kind, target)
+                self._clearances.move_to_end(key)
+                while len(self._clearances) > _CLEARANCE_LIMIT:
+                    self._clearances.popitem(last=False)
             return self._res(cap, True, "absent", "no_refund_for_key", extra={
                 "verdict": "absent", "idempotency_key": key, "complete": True, "scanned": len(rows), "probe_token": token, "refunds": []})
         found = hits[0]
-        if sig and (found.get("metadata") or {}).get(_rf.META_REQUEST_SIG) != sig:
+        summary = _rf.refund_summary(found)
+        if sig and (_md(found).get(_rf.META_REQUEST_SIG) != sig or (kind == "charge" and found.get("charge") != target)):
             return inconclusive("key_reused_for_different_request", "a refund carries this key but another request's signature",
-                                idempotency_key=key, refunds=[_rf.refund_summary(found)])
-        return self._res(cap, True, "found", "refund_for_key", object_id=str(found["id"]),
-                         extra={"verdict": "found", "idempotency_key": key, "complete": True, "scanned": len(rows),
-                                "refunds": [_rf.refund_summary(found)]})
+                                idempotency_key=key, refunds=[summary])
+        base = {"idempotency_key": key, "complete": True, "scanned": len(rows), "refunds": [summary], "refund_status": found.get("status")}
+        if not sig:
+            return self._res(cap, False, _rf.UNKNOWN, "found_unverified_request", object_id=str(found["id"]),
+                             error="found_unverified_request: a refund carries this key but no request was given to confirm it is the same refund",
+                             extra=dict(base, verdict="found_unverified"))
+        res = self._refund_result(cap, found, key, replayed=True)
+        if res.data["outcome"] != _rf.UNKNOWN:
+            self._forget(key)                                        # the refund exists: nothing is unresolved any more
+        return self._res(cap, res.ok, res.data["outcome"], "refund_for_key", object_id=res.provider_object_id,
+                         error=res.error, extra=dict(base, verdict="found"))
 
     # ── payout reads (GET only) ──────────────────────────────────────────────────
     def _list_all(self, path: str, params: Mapping[str, Any], max_pages: int):
@@ -388,7 +486,7 @@ class StripeAdapter(BaseAdapter):
 
     def _payout_read(self, cap: Capability, request: Dict[str, Any]) -> ProviderResult:
         pid = str(request.get("payout_id") or request.get("id") or "")
-        if pid and not _PAYOUT_ID.match(pid):
+        if pid and not _PAYOUT_ID.fullmatch(pid):
             return _fail(cap, "validation_failed: payout id is not a po_… identifier")
         if pid:
             status, data, err = self._get(f"payouts/{path_segment(pid)}", extra_headers=_version_header())
@@ -417,7 +515,7 @@ class StripeAdapter(BaseAdapter):
 
     def _balance_transactions(self, cap: Capability, request: Dict[str, Any]) -> ProviderResult:
         pid = str(request.get("payout_id") or request.get("payout") or "")
-        if not _PAYOUT_ID.match(pid):
+        if not _PAYOUT_ID.fullmatch(pid):
             return _fail(cap, "validation_failed: payout id is not a po_… identifier")
         status, data, err = self._get(f"payouts/{path_segment(pid)}", extra_headers=_version_header())
         if err:
@@ -482,8 +580,12 @@ class StripeAdapter(BaseAdapter):
         from a request. Returns ``(status, json, err)``; ``err`` is non-empty when no usable answer arrived (the request may
         still have been applied). A failure BEFORE anything is sent (an unusable credential, a header that cannot be sent)
         raises :class:`Refusal`, never an UNKNOWN."""
+        # defence in depth: this is the only write, so it re-checks what the caller of it already validated
+        if not (_rf.is_int(params.get("amount")) and 0 < params["amount"] <= _rf.MAX_AMOUNT and isinstance(params.get("charge"), str)
+                and _rf.CHARGE_ID.fullmatch(params["charge"]) and _rf.IDEMPOTENCY_KEY.fullmatch(key)):
+            raise Refusal("internal_guard", "a refund needs an integer amount, a charge id and an idempotency key")
         auth = self._bearer()
-        headers = {"Content-Type": "application/x-www-form-urlencoded", **auth, "Idempotency-Key": key}
+        headers = {"Content-Type": "application/x-www-form-urlencoded", **auth, "Idempotency-Key": key, **_version_header()}
         body = urllib.parse.urlencode(params).encode("utf-8")
         try:
             resp: Response = self._transport.request("POST", _API + "refunds", headers=headers, body=body)
@@ -496,7 +598,7 @@ class StripeAdapter(BaseAdapter):
     def _get_safe(self, path: str):
         """A GET that never raises: ``(status, json, err)``; ``err`` is non-empty when no answer was received."""
         try:
-            return self._get(path)
+            return self._get(path, extra_headers=_version_header())
         except Exception as e:  # noqa: BLE001
             return 0, {}, f"transport_error ({type(e).__name__})"
 
@@ -507,6 +609,12 @@ class StripeAdapter(BaseAdapter):
         except TransportTimeout:
             return 0, {}, "timeout"
         return resp.status, (resp.json or {}), ""
+
+
+def _md(row: Any) -> Dict[str, Any]:
+    """A refund's metadata as a dict, whatever Stripe (or a proxy) sent: anything else is "no metadata"."""
+    md = row.get("metadata") if isinstance(row, dict) else None
+    return md if isinstance(md, dict) else {}
 
 
 def _version_header() -> Dict[str, str]:

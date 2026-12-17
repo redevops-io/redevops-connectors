@@ -41,7 +41,7 @@ def _t(**routes):
 
 
 def _a(t, resolver):
-    return StripeAdapter(transport=t, resolver=resolver, credential_ref="stripe:key")
+    return StripeAdapter(transport=t, resolver=resolver, credential_ref="stripe:key", ephemeral_pins_for_tests=True)   # test-only pin store
 
 
 def test_new_capabilities_are_tier1_read_only_and_old_ones_unchanged(resolver):
@@ -138,6 +138,6 @@ def test_observe_a_payout_and_conformance_still_passes(resolver):
     a = _a(t, resolver)
     assert a.observe("po_FX0001").found and not a.observe("po_NOPE").found
     probe = ConformanceProbe(write_capability="billing.refund.execute", write_request={  # hardened (E2b): an explicit amount, currency and key; a bare {"charge": ...} is refused
-        "charge": "ch_TEST123", "amount": 1099, "currency": "usd", "idempotency_key": "test-key-for-conformance"},
+        "charge": "ch_TEST123", "amount": 1099, "currency": "usd", "mission_id": "mission-1", "action_id": "conformance"},
                              observe_ref="re_FAKE0001")
     assert run_conformance(a, probe=probe, resolver=resolver).passed

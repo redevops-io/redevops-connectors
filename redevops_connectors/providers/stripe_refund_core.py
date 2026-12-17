@@ -33,6 +33,8 @@ META_ACTION_ID = "agentic_action_id"          # diagnostic only: never used to m
 IDEMPOTENCY_WINDOW_S = 23 * 3600.0
 
 PROBE_PAGE_LIMIT, PROBE_MAX_PAGES = 100, 10
+#: Stripe's largest amount is 8 digits for most currencies; anything beyond this is refused before it can be formatted or compared
+MAX_AMOUNT = 10 ** 13
 
 CHARGE_ID = re.compile(r"(?:ch|py)_[A-Za-z0-9]{1,64}")
 PAYMENT_INTENT_ID = re.compile(r"pi_[A-Za-z0-9]{1,64}")
@@ -43,8 +45,8 @@ ACTION_ID = re.compile(r"[A-Za-z0-9._:\-]{1,200}")
 IDEMPOTENCY_KEY = re.compile(r"[\x21-\x7e]{1,255}")
 REASONS = frozenset({"duplicate", "fraudulent", "requested_by_customer"})
 
-#: Stripe's zero-decimal currencies: the amount is whole units, there is no x100 (1000 JPY is amount=1000).
-ZERO_DECIMAL = frozenset({"bif", "clp", "djf", "gnf", "jpy", "kmf", "krw", "mga", "pyg", "rwf", "vnd", "vuv", "xaf", "xof", "xpf"})
+# Zero-decimal currencies (JPY, KRW, ...): the amount is whole units. Nothing here ever scales an amount, so there is no
+# zero-decimal table: 1000 JPY is amount=1000, exactly as given (pinned by a test).
 #: three-decimal currencies: Stripe wants the amount to be a multiple of 10 (the last digit is not usable)
 THREE_DECIMAL = frozenset({"bhd", "jod", "kwd", "omr", "tnd"})
 
@@ -76,12 +78,13 @@ def refund_idempotency_key(mission_id: str, action_id: str) -> str:
     return f"refund-{digest[:40]}"
 
 
-def request_signature(target_kind: str, target_id: str, amount: Optional[int], full: bool, currency: str,
-                      reason: str) -> str:
-    """A digest of the INTENT of a refund request. It is written into the refund's metadata, so a later look-up can tell
-    "the refund for this key and this request" from "a refund that reused this key for something else". A full refund
-    is signed as ``full`` (not as the amount it resolved to), because the amount is whatever remained at the time."""
-    body = _json.dumps([target_kind, target_id, "full" if full else amount, currency.lower(), reason or ""], separators=(",", ":"))
+def request_signature(amount: Optional[int], full: bool, currency: str, reason: str) -> str:
+    """A digest of the INTENT of a refund request (an amount or the full intent, the currency, the reason). It is written into the
+    refund's metadata, so a later look-up can tell "the refund for this key and this request" from "a refund that reused this key
+    for something else". A full refund is signed as ``full`` (not as the amount it resolved to), because the amount is whatever
+    remained at the time. The target is NOT part of it (a charge and its payment intent are the same refund); it is checked
+    against the refund's own ``charge`` field instead."""
+    body = _json.dumps(["full" if full else amount, currency.lower(), reason or ""], separators=(",", ":"))
     return hashlib.sha256(body.encode()).hexdigest()
 
 
@@ -130,9 +133,23 @@ def validate_target(req: Mapping[str, Any]) -> Tuple[str, str]:
     raise Refusal("target_required", "a charge or a payment_intent is required")
 
 
+def validate_identity(req: Mapping[str, Any]) -> Tuple[str, str, str]:
+    """The mission and action a refund belongs to, and the idempotency key derived from them. A key the caller supplies is
+    accepted only if it EQUALS the derived one (so it cannot be minted afresh on a retry); a blank or other key is refused."""
+    mission, action = req.get("mission_id"), req.get("action_id")
+    for name, v in (("mission_id", mission), ("action_id", action)):
+        if not (isinstance(v, str) and ACTION_ID.fullmatch(v)):
+            raise Refusal(f"{name}_required", f"{name} is required (letters, digits and . _ : - only, at most 200 characters): the idempotency key is derived from the mission and action")
+    key = refund_idempotency_key(mission, action)
+    if "idempotency_key" in req and req.get("idempotency_key") != key:
+        raise Refusal("idempotency_key_not_derived",
+                      "the idempotency key must be the one derived from mission_id and action_id (refund_idempotency_key); omit it to have it derived")
+    return mission, action, key
+
+
 def validate_refund_request(req: Mapping[str, Any]) -> RefundRequest:
     """Validate everything that can be validated without reading Stripe. Raises :class:`Refusal`; nothing has been sent."""
-    key = validate_idempotency_key(req.get("idempotency_key"))
+    mission, action_id, key = validate_identity(req)
     kind, target = validate_target(req)
     full = req.get("full_refund", False)
     if not isinstance(full, bool):
@@ -143,17 +160,14 @@ def validate_refund_request(req: Mapping[str, Any]) -> RefundRequest:
     if amount is None and not full:
         raise Refusal("amount_required",
                       "an explicit amount (integer minor units) or an explicit full_refund=True is required: Stripe treats a missing amount as a refund of the WHOLE charge")
-    if amount is not None and not (is_int(amount) and amount > 0):
-        raise Refusal("invalid_amount", "amount must be a positive integer in minor units (no float, no string, no bool)")
+    if amount is not None and not (is_int(amount) and 0 < amount <= MAX_AMOUNT):
+        raise Refusal("invalid_amount", f"amount must be a positive integer in minor units, at most {MAX_AMOUNT} (no float, no string, no bool)")
     currency = req.get("currency")
     if not (isinstance(currency, str) and CURRENCY.fullmatch(currency)):
         raise Refusal("currency_required", "an explicit three-letter currency is required")
     currency = currency.lower()
     if amount is not None and currency in THREE_DECIMAL and amount % 10:
         raise Refusal("amount_not_valid_for_currency", f"{currency} is a three-decimal currency: Stripe wants a multiple of 10")
-    action_id = req.get("action_id", "")
-    if action_id not in ("", None) and not (isinstance(action_id, str) and ACTION_ID.fullmatch(action_id)):
-        raise Refusal("invalid_action_id", "action_id may hold letters, digits and . _ : - only (at most 200 characters)")
     reason = req.get("reason", "")
     if reason not in ("", None) and reason not in REASONS:
         raise Refusal("invalid_reason", f"reason must be one of {sorted(REASONS)}")
@@ -162,8 +176,8 @@ def validate_refund_request(req: Mapping[str, Any]) -> RefundRequest:
         raise Refusal("invalid_probe_token", "probe_token must be the token a refund probe returned")
     reason = reason or ""
     return RefundRequest(target_kind=kind, target_id=target, amount=amount, full=full, currency=currency, key=key,
-                         action_id=action_id or "", reason=reason, probe_token=token or "",
-                         sig=request_signature(kind, target, amount, full, currency, reason))
+                         action_id=action_id, reason=reason, probe_token=token or "",
+                         sig=request_signature(amount, full, currency, reason))
 
 
 def charge_facts(charge: Mapping[str, Any], charge_id: str, currency: str) -> int:
@@ -180,7 +194,7 @@ def charge_facts(charge: Mapping[str, Any], charge_id: str, currency: str) -> in
         raise Refusal("currency_mismatch", f"the request is in {currency} but the charge is in {cur.lower()}")
     # fail closed on a missing OR malformed amount: never fall back to charge.amount (larger than the captured part on a partial capture)
     captured, refunded = charge.get("amount_captured"), charge.get("amount_refunded")
-    if not (is_int(captured) and captured > 0):
+    if not (is_int(captured) and 0 < captured <= MAX_AMOUNT):
         raise Refusal("charge_unverifiable", "the charge does not state a positive integer amount_captured")
     if not (is_int(refunded) and 0 <= refunded <= captured):
         raise Refusal("charge_unverifiable", "the charge does not state a sane integer amount_refunded")
