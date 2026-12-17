@@ -78,14 +78,22 @@ def refund_idempotency_key(mission_id: str, action_id: str) -> str:
     return f"refund-{digest[:40]}"
 
 
-def request_signature(amount: Optional[int], full: bool, currency: str, reason: str) -> str:
-    """A digest of the INTENT of a refund request (an amount or the full intent, the currency, the reason). It is written into the
-    refund's metadata, so a later look-up can tell "the refund for this key and this request" from "a refund that reused this key
-    for something else". A full refund is signed as ``full`` (not as the amount it resolved to), because the amount is whatever
-    remained at the time. The target is NOT part of it (a charge and its payment intent are the same refund); it is checked
-    against the refund's own ``charge`` field instead."""
-    body = _json.dumps(["full" if full else amount, currency.lower(), reason or ""], separators=(",", ":"))
-    return hashlib.sha256(body.encode()).hexdigest()
+def request_signature(charge_id: str, amount: Optional[int], currency: str, full: bool) -> str:
+    """A digest of WHAT is being refunded: the charge, an amount or the full intent, the currency. Byte-identical to the enterprise
+    adapter's ``request_signature`` (``sha256`` of the compact JSON ``[charge, "full" | amount, currency.lower()]``, first 32 hex
+    characters), so a refund written by one adapter can be recognised by the other. It is written into the refund's metadata, so a
+    later look-up can tell "the refund for this key and this request" from "a refund that reused this key for something else", and a
+    pin or completed record carries it so a retry or a re-run is held to the original request. A full refund is signed as ``full``
+    (not as the amount it resolved to), because that amount is whatever remained at the time. The charge is the RESOLVED charge: a
+    payment intent is resolved to its charge first, so a charge and its payment intent are the same request, and another charge is not.
+    The reason is not part of it (it is compared on its own, see :func:`same_reason`)."""
+    body = _json.dumps([charge_id, "full" if full else amount, str(currency).lower()], separators=(",", ":"))
+    return hashlib.sha256(body.encode()).hexdigest()[:32]
+
+
+def same_reason(recorded: Any, requested: str) -> bool:
+    """The reason a refund was recorded or created with, against the one now requested ("" and a missing reason are the same)."""
+    return (recorded if isinstance(recorded, str) else "") == (requested or "")
 
 
 class Refusal(Exception):
@@ -99,7 +107,7 @@ class Refusal(Exception):
 class RefundRequest:
     """A validated refund request. Built only by :func:`validate_refund_request`."""
 
-    __slots__ = ("target_kind", "target_id", "amount", "full", "currency", "key", "action_id", "reason", "probe_token", "sig")
+    __slots__ = ("target_kind", "target_id", "amount", "full", "currency", "key", "action_id", "reason", "probe_token")
 
     def __init__(self, **kw: Any) -> None:
         for k in self.__slots__:
@@ -176,8 +184,7 @@ def validate_refund_request(req: Mapping[str, Any]) -> RefundRequest:
         raise Refusal("invalid_probe_token", "probe_token must be the token a refund probe returned")
     reason = reason or ""
     return RefundRequest(target_kind=kind, target_id=target, amount=amount, full=full, currency=currency, key=key,
-                         action_id=action_id, reason=reason, probe_token=token or "",
-                         sig=request_signature(amount, full, currency, reason))
+                         action_id=action_id, reason=reason, probe_token=token or "")
 
 
 def charge_facts(charge: Mapping[str, Any], charge_id: str, currency: str) -> int:
@@ -208,8 +215,8 @@ def charge_facts(charge: Mapping[str, Any], charge_id: str, currency: str) -> in
     return captured - refunded
 
 
-def metadata_for(req: RefundRequest) -> Dict[str, str]:
-    md = {META_IDEMPOTENCY_KEY: req.key, META_REQUEST_SIG: req.sig}
+def metadata_for(req: RefundRequest, sig: str) -> Dict[str, str]:
+    md = {META_IDEMPOTENCY_KEY: req.key, META_REQUEST_SIG: sig}
     if req.action_id:
         md[META_ACTION_ID] = req.action_id
     return md

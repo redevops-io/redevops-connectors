@@ -6,6 +6,8 @@ is forgotten after 24 hours), so a broken adapter cannot pass by luck.
 """
 from __future__ import annotations
 
+import hashlib
+import json
 import re
 import threading
 import urllib.parse
@@ -17,8 +19,14 @@ from _stripe_fake import FakeStripe, charge
 from redevops_connectors import InMemorySecretResolver, Response, UnsupportedCapability
 from redevops_connectors.providers import stripe as stripe_module
 from redevops_connectors.providers.stripe import InMemoryPinStore, SqlitePinStore, StripeAdapter
-from redevops_connectors.providers.stripe_refund_core import refund_idempotency_key
+from redevops_connectors.providers.stripe_refund_core import refund_idempotency_key, request_signature
 from redevops_connectors.transport import TransportTimeout
+
+class DurableMem(InMemoryPinStore):
+    """A TEST DOUBLE that declares itself durable, so a test can share one store between 'processes' and inject faults into it.
+    The real adapter accepts only a store that says ``durable = True`` (SqlitePinStore, or a store backed by the kernel)."""
+    durable = True
+
 
 API_KEY = "sk_test_NOT_A_REAL_KEY_hardening"
 KEY = refund_idempotency_key("mission-1", "action-1")          # the key is DERIVED from the mission and the action
@@ -383,7 +391,7 @@ def test_a_connection_failure_with_no_response_is_unknown(fake, resolver):
 
 @pytest.mark.parametrize("mutate", [lambda d: d.update(amount=399), lambda d: d.update(charge="ch_OTHER"),
                                     lambda d: d.update(currency="eur"), lambda d: d.update(metadata={}),
-                                    lambda d: d.update(id="xx_1")])
+                                    lambda d: d.update(id="xx_1"), lambda d: d.update(reason="fraudulent")])
 def test_a_200_that_does_not_match_the_request_is_unknown_not_success(fake, resolver, mutate):
     class Tamper:
         def request(self, method, url, **kw):
@@ -502,7 +510,9 @@ def test_several_refunds_carrying_one_key_are_inconclusive(fake, resolver):
     a = make(fake, resolver)
     ex(a)
     dup = dict(fake.refunds[0]); dup["id"] = "re_DUP"; fake.refunds.append(dup)
-    assert probe(a).data["verdict"] == "inconclusive" and ex(a).data["reason"] == "several_refunds_for_key"
+    assert probe(a).data["verdict"] == "inconclusive"
+    b = make(fake, resolver)                                              # a process with no record of the key: the list is what it has
+    assert ex(b).data["reason"] == "several_refunds_for_key" and len(fake.posts()) == 1
 
 
 @pytest.mark.parametrize("bad", ["", "k\n", "a b", None])
@@ -621,7 +631,7 @@ def test_a_payment_intent_that_is_not_succeeded_or_whose_charge_is_foreign_is_re
 # ═════════════════════════ 7. Stripe is the memory: nothing relies on process state ══════════════════════════════════
 def test_after_a_restart_the_same_key_finds_the_refund_and_sends_nothing(fake, resolver):
     fake.script.append(("timeout_after",))
-    pins = InMemoryPinStore()                                             # what a durable store keeps across a restart
+    pins = DurableMem()                                             # what a durable store keeps across a restart
     assert outcome(ex(make(fake, resolver, pins=pins))) == "unknown"
     fresh = make(fake, resolver, pins=pins)                               # a new process: no memory of the UNKNOWN
     assert ex(fresh).data["reason"] == "probe_required"                   # the pin says an attempt is unresolved: nothing is sent
@@ -632,7 +642,7 @@ def test_after_a_restart_the_same_key_finds_the_refund_and_sends_nothing(fake, r
 
 def test_more_than_24_hours_later_the_refund_is_still_found_by_its_key_not_duplicated(fake, resolver):
     fake.script.append(("timeout_after",))
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     ex(make(fake, resolver, pins=pins))
     fake.forget_keys()                                                    # Stripe has forgotten the key
     fresh = make(fake, resolver, pins=pins)
@@ -651,7 +661,7 @@ def test_if_the_refund_list_cannot_be_read_nothing_is_sent_and_it_is_a_clean_ref
 
 def test_if_the_refund_list_cannot_be_read_and_an_earlier_attempt_is_on_record_it_is_unknown(fake, resolver):
     fake.script.append(("timeout_before",))
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     ex(make(fake, resolver, pins=pins))
     fresh = make(fake, resolver, pins=pins)
     token = probe(fresh).data["probe_token"]
@@ -948,7 +958,7 @@ def test_the_ephemeral_opt_out_is_explicit_and_refused_in_production(fake, resol
 def test_the_attempt_is_recorded_before_the_send(fake, resolver):
     seen = {}
 
-    class Spy(InMemoryPinStore):
+    class Spy(DurableMem):
         pass
     pins = Spy()
 
@@ -960,19 +970,19 @@ def test_the_attempt_is_recorded_before_the_send(fake, resolver):
     a = StripeAdapter(transport=Looking(), resolver=resolver, credential_ref="stripe:key", pin_store=pins)
     assert ex(a).ok
     assert seen["pin_at_send"] and seen["pin_at_send"]["amount"] == 400 and seen["pin_at_send"]["sig_hash"]
-    assert pins.get(KEY) is None                                          # and removed once the refund is known
+    assert pins.get(KEY)["state"] == "completed"                          # and replaced by a completed record once the refund is known
 
 
 def test_a_pin_that_cannot_be_written_means_nothing_is_sent(fake, resolver):
-    class Broken(InMemoryPinStore):
-        def put(self, key, record):
+    class Broken(DurableMem):
+        def put_if_absent(self, key, record):
             raise OSError("disk full")
     r = ex(make(fake, resolver, pins=Broken()))
     assert not r.ok and r.data["reason"] == "pin_store_failed" and fake.posts() == []
 
 
 def test_a_pin_store_that_cannot_be_read_fails_closed(fake, resolver):
-    class Unreadable(InMemoryPinStore):
+    class Unreadable(DurableMem):
         def get(self, key):
             raise OSError("locked")
     r = ex(make(fake, resolver, pins=Unreadable()))
@@ -982,7 +992,7 @@ def test_a_pin_store_that_cannot_be_read_fails_closed(fake, resolver):
 def test_after_a_restart_with_a_lagging_refund_list_the_answer_is_unknown_not_a_clean_refusal(fake, resolver):
     # was (review F2): 800 on a 1099 charge applied, answer lost, the list lags, new process, same request -> not_applied
     fake.script.append(("timeout_after",))
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     assert outcome(ex(make(fake, resolver, pins=pins), amount=800)) == "unknown"
     fake.hidden.add(fake.refunds[0]["id"])                                # the list does not show it yet
     fresh = make(fake, resolver, pins=pins)
@@ -997,7 +1007,7 @@ def test_after_a_restart_with_a_lagging_refund_list_the_answer_is_unknown_not_a_
 
 def test_the_full_refund_variant_after_a_restart_is_unknown_too(fake, resolver):
     fake.script.append(("timeout_after",))
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     ex(make(fake, resolver, pins=pins), amount=_DROP, full_refund=True)
     fake.hidden.add(fake.refunds[0]["id"])
     fresh = make(fake, resolver, pins=pins)
@@ -1013,13 +1023,13 @@ def test_a_durable_sqlite_pin_store_survives_a_restart(fake, resolver, tmp_path)
     fresh = make(fake, resolver, pins=SqlitePinStore(path))               # a new process, the same file
     assert ex(fresh).data["reason"] == "probe_required"
     r = ex(fresh, probe_token=probe(fresh).data["probe_token"])
-    assert r.ok and refund_count(fake) == 1 and SqlitePinStore(path).get(KEY) is None
+    assert r.ok and refund_count(fake) == 1 and SqlitePinStore(path).get(KEY)["state"] == "completed"
     assert [p["headers"]["Idempotency-Key"] for p in fake.posts()] == [KEY, KEY]
 
 
 def test_the_retry_window_and_request_come_from_the_pin_not_from_the_retry_call(fake, resolver, clock):
     fake.script.append(("timeout_before",))
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     ex(make(fake, resolver, clock, pins=pins))
     clock.now += 24 * 3600                                                # a day later, in a new process
     fresh = make(fake, resolver, clock, pins=pins)
@@ -1028,7 +1038,7 @@ def test_the_retry_window_and_request_come_from_the_pin_not_from_the_retry_call(
 
 
 def test_a_definite_rejection_leaves_no_pin(fake, resolver):
-    pins = InMemoryPinStore()
+    pins = DurableMem()
     fake.script.append(("status_before", 402, {"error": {"type": "card_error", "message": "no"}}))
     assert outcome(ex(make(fake, resolver, pins=pins))) == "not_applied" and pins.get(KEY) is None
 
@@ -1135,3 +1145,431 @@ def test_a_probe_does_not_trust_a_list_that_ignores_its_charge_filter(fake, reso
     b = StripeAdapter(transport=IgnoresFilter(), resolver=resolver, credential_ref="stripe:key", ephemeral_pins_for_tests=True)
     p = probe(b)
     assert p.data["verdict"] == "inconclusive" and p.data["reason"] == "key_reused_for_different_request"
+
+
+# ═════════════════════════ 14. round 3: the charge is pinned, completion is permanent, the pin store is proven durable ═════
+def _other_charge(fake, cid="ch_OTHER1", pi="pi_OTHER1"):
+    fake.charges[cid] = charge(cid=cid, payment_intent=pi)
+    fake.payment_intents[pi] = {"id": pi, "object": "payment_intent", "status": "succeeded", "latest_charge": cid}
+
+
+# -- the request signature is byte-identical to the enterprise adapter's (PR 317 request_signature) ------------------------
+def test_the_request_signature_is_byte_identical_to_the_enterprise_adapters():
+    # vectors produced by the formula of enterprise PR 317 at d840abe: sha256(json [charge, "full"|amount, currency.lower()] compact)[:32]
+    assert request_signature("ch_TEST123", 400, "usd", False) == "77ac21cf48989813005de2951ab147d9"
+    assert request_signature("ch_TEST123", None, "USD", True) == "92102d9a091436bc4c48e89ce107a196"
+    assert request_signature("ch_OTHER1", 400, "usd", False) == "de875ec67ea66d3228a8e253c72ae263"
+    raw = json.dumps(["ch_TEST123", 400, "usd"], separators=(",", ":"))
+    assert request_signature("ch_TEST123", 400, "usd", False) == hashlib.sha256(raw.encode()).hexdigest()[:32]
+
+
+def test_the_signature_names_the_charge_and_the_sent_metadata_carries_it(fake, resolver):
+    assert request_signature("ch_TEST123", 400, "usd", False) != request_signature("ch_OTHER1", 400, "usd", False)
+    a = make(fake, resolver)
+    assert ex(a).ok
+    assert fake.posts()[0]["form"]["metadata[agentic_request_sig]"] == "77ac21cf48989813005de2951ab147d9"
+    fake2 = FakeStripe(); a2 = make(fake2, resolver)                      # a payment intent: the signature carries the RESOLVED charge
+    assert ex(a2, charge=_DROP, payment_intent="pi_TEST789").ok
+    assert fake2.posts()[0]["form"]["metadata[agentic_request_sig]"] == "77ac21cf48989813005de2951ab147d9"
+
+
+def test_a_full_refund_is_signed_as_full_with_its_charge(fake, resolver):
+    assert ex(make(fake, resolver), amount=_DROP, full_refund=True).ok
+    assert fake.posts()[0]["form"]["metadata[agentic_request_sig]"] == "92102d9a091436bc4c48e89ce107a196"
+
+
+# -- R1: the charge is pinned in every path ---------------------------------------------------------------------------------
+def test_after_unknown_a_retry_against_another_charge_is_refused(fake, resolver):
+    _other_charge(fake)
+    fake.script.append(("timeout_before",))
+    a = make(fake, resolver)
+    assert outcome(ex(a)) == "unknown"
+    token = probe(a, charge="ch_OTHER1").data["probe_token"]
+    r = ex(a, charge="ch_OTHER1", probe_token=token)
+    assert outcome(r) == "unknown" and r.data["reason"] == "request_changed" and r.data["earlier_attempt_unresolved"] is True
+    assert len(fake.posts()) == 1 and refund_count(fake) == 0
+
+
+def test_after_unknown_a_retry_by_a_payment_intent_of_another_charge_is_refused(fake, resolver):
+    _other_charge(fake)
+    fake.script.append(("timeout_before",))
+    a = make(fake, resolver)
+    ex(a)
+    token = probe(a, charge=_DROP, payment_intent="pi_OTHER1").data["probe_token"]
+    r = ex(a, charge=_DROP, payment_intent="pi_OTHER1", probe_token=token)
+    assert outcome(r) == "unknown" and r.data["reason"] == "request_changed" and len(fake.posts()) == 1 and refund_count(fake) == 0
+
+
+def test_a_retry_by_the_payment_intent_of_the_same_charge_is_the_same_request(fake, resolver):
+    fake.script.append(("timeout_before",))
+    a = make(fake, resolver)
+    ex(a)
+    token = probe(a, charge=_DROP, payment_intent="pi_TEST789").data["probe_token"]
+    assert ex(a, charge=_DROP, payment_intent="pi_TEST789", probe_token=token).ok and refund_count(fake) == 1
+
+
+def test_after_a_restart_a_retry_against_another_charge_is_refused(fake, resolver):
+    _other_charge(fake)
+    fake.script.append(("timeout_before",))
+    pins = DurableMem()
+    ex(make(fake, resolver, pins=pins))
+    fresh = make(fake, resolver, pins=pins)
+    token = probe(fresh, charge="ch_OTHER1").data["probe_token"]
+    r = ex(fresh, charge="ch_OTHER1", probe_token=token)
+    assert r.data["reason"] == "request_changed" and len(fake.posts()) == 1
+
+
+def test_with_a_lagging_list_a_retry_against_another_charge_is_still_refused(fake, resolver):
+    _other_charge(fake)
+    fake.script.append(("timeout_after",))                                # applied on ch_TEST123, answer lost
+    pins = DurableMem()
+    ex(make(fake, resolver, pins=pins))
+    fake.hidden.add(fake.refunds[0]["id"])
+    fresh = make(fake, resolver, pins=pins)
+    token = probe(fresh, charge="ch_OTHER1").data["probe_token"]
+    r = ex(fresh, charge="ch_OTHER1", probe_token=token)
+    assert outcome(r) == "unknown" and r.data["reason"] == "request_changed"
+    assert len(fake.posts()) == 1 and refund_count(fake) == 1 and fake.charges["ch_OTHER1"]["amount_refunded"] == 0
+
+
+def test_the_pinned_charge_is_compared_even_when_the_signature_matches(fake, resolver):
+    # defence in depth: a pin whose charge differs from the request's charge refuses, whatever its signature says
+    fake.script.append(("timeout_before",))
+    pins = DurableMem()
+    ex(make(fake, resolver, pins=pins))
+    rec = pins.get(KEY)
+    pins.put(KEY, dict(rec, charge_id="ch_OTHER1"))
+    fresh = make(fake, resolver, pins=pins)
+    r = ex(fresh, probe_token=probe(fresh).data["probe_token"])
+    assert r.data["reason"] == "request_changed" and len(fake.posts()) == 1
+
+
+# -- R2: completion is a permanent tombstone ------------------------------------------------------------------------------
+def test_success_leaves_a_completed_record_that_is_never_deleted(fake, resolver):
+    deleted = []
+
+    class Spy(DurableMem):
+        def delete(self, key):
+            deleted.append(key)
+            super().delete(key)
+    pins = Spy()
+    a = make(fake, resolver, pins=pins)
+    assert ex(a).ok
+    rec = pins.get(KEY)
+    assert rec["state"] == "completed" and rec["refund_id"] == fake.refunds[0]["id"] and rec["charge_id"] == "ch_TEST123"
+    assert rec["sig_hash"] == request_signature("ch_TEST123", 400, "usd", False) and rec["refund_status"] == "succeeded"
+    assert ex(a).ok and deleted == []
+
+
+def test_a_completed_action_refuses_a_different_request_for_the_same_key(fake, resolver):
+    _other_charge(fake)
+    a = make(fake, resolver)
+    assert ex(a).ok
+    for over in ({"charge": "ch_OTHER1"}, {"amount": 500}, {"currency": "eur"}, {"amount": _DROP, "full_refund": True},
+                 {"charge": _DROP, "payment_intent": "pi_OTHER1"}):
+        r = ex(a, **over)
+        assert not r.ok and outcome(r) == "not_applied" and r.data["reason"] == "idempotency_key_reuse", over
+    assert len(fake.posts()) == 1 and refund_count(fake) == 1
+
+
+def test_completion_holds_when_the_list_lags_and_after_stripes_24_hours_and_after_a_restart(fake, resolver):
+    _other_charge(fake)
+    pins = DurableMem()
+    assert ex(make(fake, resolver, pins=pins)).ok
+    fake.hidden.add(fake.refunds[0]["id"])                                # the list does not show it
+    fake.forget_keys()                                                    # and Stripe forgot the key
+    fresh = make(fake, resolver, pins=pins)
+    for over in ({"charge": "ch_OTHER1"}, {"amount": 500}):
+        r = ex(fresh, **over)
+        assert r.data["reason"] == "idempotency_key_reuse" and outcome(r) == "not_applied", over
+    assert len(fake.posts()) == 1 and refund_count(fake) == 1
+
+
+def test_the_same_completed_request_replays_the_recorded_result_without_sending(fake, resolver):
+    a = make(fake, resolver)
+    first = ex(a)
+    fake.calls.clear()
+    fake.list_error = ("status", 500)                                     # nothing needs the list: the record answers
+    again = ex(a)
+    assert again.ok and again.data["replayed"] is True and again.provider_object_id == first.provider_object_id
+    assert again.data["amount"] == 400 and again.data["charge"] == "ch_TEST123" and fake.calls == []
+
+
+def test_a_completed_refund_replays_after_a_restart_with_a_lagging_list(fake, resolver, tmp_path):
+    path = str(tmp_path / "pins.db")
+    assert ex(make(fake, resolver, pins=SqlitePinStore(path))).ok
+    fake.hidden.add(fake.refunds[0]["id"]); fake.forget_keys()
+    r = ex(make(fake, resolver, pins=SqlitePinStore(path)))
+    assert r.ok and r.data["replayed"] is True and len(fake.posts()) == 1 and refund_count(fake) == 1
+
+
+@pytest.mark.parametrize("status,outc", [("pending", "pending"), ("failed", "failed")])
+def test_a_completed_pending_or_failed_refund_replays_as_such_and_is_never_resent(fake, resolver, status, outc):
+    fake.default_refund_status = status
+    a = make(fake, resolver)
+    assert outcome(ex(a)) == outc
+    again = ex(a)
+    assert outcome(again) == outc and again.data["replayed"] is True and len(fake.posts()) == 1
+
+
+def test_a_refund_found_by_a_probe_is_recorded_as_completed_too(fake, resolver):
+    _other_charge(fake)
+    fake.script.append(("timeout_after",))
+    pins = DurableMem()
+    ex(make(fake, resolver, pins=pins))
+    fresh = make(fake, resolver, pins=pins)
+    assert probe(fresh).data["verdict"] == "found"
+    assert pins.get(KEY)["state"] == "completed"
+    fake.hidden.add(fake.refunds[0]["id"]); fake.forget_keys()
+    assert ex(fresh, amount=500).data["reason"] == "idempotency_key_reuse"
+    assert ex(fresh, charge="ch_OTHER1").data["reason"] == "idempotency_key_reuse"
+    assert ex(fresh).data["replayed"] is True and len(fake.posts()) == 1
+
+
+def test_a_definite_rejection_is_not_a_completion(fake, resolver):
+    pins = DurableMem()
+    fake.script.append(("status_before", 402, {"error": {"type": "card_error", "message": "no"}}))
+    a = make(fake, resolver, pins=pins)
+    assert outcome(ex(a)) == "not_applied" and pins.get(KEY) is None
+    assert ex(a, amount=500).ok                                           # the key was never used by an applied refund
+
+
+# -- the reason is protected (the aligned signature does not carry it) ------------------------------------------------------
+def test_a_retry_with_another_reason_after_unknown_is_refused(fake, resolver):
+    fake.script.append(("timeout_before",))
+    a = make(fake, resolver)
+    assert outcome(ex(a, reason="duplicate")) == "unknown"
+    token = probe(a, reason="duplicate").data["probe_token"]
+    r = ex(a, reason="fraudulent", probe_token=token)
+    assert outcome(r) == "unknown" and r.data["reason"] == "request_changed" and len(fake.posts()) == 1
+    assert ex(a, reason=_DROP, probe_token=token).data["reason"] in ("probe_required", "request_changed") and len(fake.posts()) == 1
+
+
+def test_a_completed_action_refuses_another_reason_and_replays_the_same_one(fake, resolver):
+    a = make(fake, resolver)
+    assert ex(a, reason="duplicate").ok
+    assert ex(a, reason="fraudulent").data["reason"] == "idempotency_key_reuse"
+    assert ex(a, reason=_DROP).data["reason"] == "idempotency_key_reuse"
+    assert ex(a, reason="duplicate").data["replayed"] is True and len(fake.posts()) == 1
+
+
+def test_a_refund_found_by_key_with_another_reason_is_not_this_request(fake, resolver):
+    a = make(fake, resolver)
+    fake.refunds.append({"id": "re_ODD0001", "object": "refund", "amount": 400, "charge": "ch_TEST123", "currency": "usd", "status": "succeeded",
+                         "reason": "fraudulent", "metadata": {"agentic_idempotency_key": KEY,
+                                                              "agentic_request_sig": request_signature("ch_TEST123", 400, "usd", False)}})
+    r = ex(a, reason="duplicate")
+    assert not r.ok and r.data["reason"] == "idempotency_key_reuse" and fake.posts() == []
+    assert probe(a, reason="duplicate").data["verdict"] == "inconclusive"
+
+
+def test_the_reason_that_was_asked_for_is_the_reason_that_is_sent(fake, resolver):
+    assert ex(make(fake, resolver), reason="requested_by_customer").ok
+    assert fake.posts()[0]["form"]["reason"] == "requested_by_customer"
+
+
+# -- R3: the pin store must be provably durable ---------------------------------------------------------------------------
+def test_the_real_stores_declare_whether_they_are_durable(tmp_path):
+    assert SqlitePinStore(str(tmp_path / "p.db")).durable is True and InMemoryPinStore().durable is False
+
+
+def test_an_in_memory_store_is_refused_as_a_pin_store_outside_the_test_flag(fake, resolver):
+    a = StripeAdapter(transport=fake, resolver=resolver, credential_ref="stripe:key", pin_store=InMemoryPinStore())
+    r = ex(a)
+    assert not r.ok and r.data["reason"] == "pin_store_not_durable" and outcome(r) == "not_applied" and fake.calls == []
+    assert a.execute("billing.refund.probe", dict(BASE)).ok               # reads still work
+
+
+class _Unmarked:
+    """A duck-typed store with the right methods and no durable marker (or a wrong one)."""
+    def __init__(self, **attrs):
+        self.d = {}
+        for k, v in attrs.items():
+            setattr(self, k, v)
+
+    def get(self, key):
+        return dict(self.d[key]) if key in self.d else None
+
+    def put(self, key, record):
+        self.d[key] = dict(record)
+
+    def put_if_absent(self, key, record):
+        if key in self.d:
+            return False
+        self.d[key] = dict(record)
+        return True
+
+    def replace_if(self, key, expected, record):
+        if self.d.get(key) != expected:
+            return False
+        self.d[key] = dict(record)
+        return True
+
+    def delete(self, key):
+        self.d.pop(key, None)
+
+
+@pytest.mark.parametrize("attrs", [{}, {"durable": False}, {"durable": "yes"}, {"durable": 1}, {"durable": None}], ids=["unmarked", "false", "str", "one", "none"])
+def test_only_a_store_that_says_durable_is_true_is_accepted(fake, resolver, attrs):
+    a = StripeAdapter(transport=fake, resolver=resolver, credential_ref="stripe:key", pin_store=_Unmarked(**attrs))
+    r = ex(a)
+    assert r.data["reason"] == "pin_store_not_durable" and fake.calls == []
+
+
+def test_a_durable_store_without_an_atomic_first_write_is_refused(fake, resolver):
+    class NoCas(_Unmarked):
+        put_if_absent = None
+    a = StripeAdapter(transport=fake, resolver=resolver, credential_ref="stripe:key", pin_store=NoCas(durable=True))
+    assert ex(a).data["reason"] == "pin_store_not_durable" and fake.calls == []
+
+
+def test_the_ephemeral_flag_with_a_store_is_refused_and_the_flag_alone_works_in_the_test_profile(fake, resolver):
+    with pytest.raises(ValueError):
+        StripeAdapter(transport=fake, resolver=resolver, ephemeral_pins_for_tests=True, pin_store=DurableMem())
+    assert ex(StripeAdapter(transport=fake, resolver=resolver, credential_ref="stripe:key", ephemeral_pins_for_tests=True)).ok
+
+
+def test_a_store_that_drops_the_write_is_refused_before_any_send(fake, resolver):
+    class NoOp(DurableMem):
+        def put(self, key, record):
+            pass
+
+        def put_if_absent(self, key, record):
+            return True                                                   # claims success, keeps nothing
+    r = ex(make(fake, resolver, pins=NoOp()))
+    assert not r.ok and r.data["reason"] == "pin_store_unverified" and fake.posts() == []
+
+
+@pytest.mark.parametrize("field,value", [("sig_hash", "0" * 32), ("sent_at", 1.0), ("charge_id", "ch_OTHER1")])
+def test_a_store_that_reads_back_something_else_is_refused_before_any_send(fake, resolver, field, value):
+    class Stale(DurableMem):
+        def get(self, key):
+            r = super().get(key)
+            return dict(r, **{field: value}) if r else r
+    r = ex(make(fake, resolver, pins=Stale()))
+    assert not r.ok and r.data["reason"] == "pin_store_unverified" and fake.posts() == []
+
+
+def test_a_retry_through_a_store_that_does_not_keep_the_write_is_refused_and_unknown(fake, resolver):
+    fake.script.append(("timeout_before",))
+    pins = DurableMem()
+    a = make(fake, resolver, pins=pins)
+    ex(a)
+
+    class Forgets(DurableMem):
+        def replace_if(self, key, expected, record):
+            return True                                                   # claims it replaced, keeps the old record
+    stale = Forgets(); stale.put(KEY, pins.get(KEY))
+    b = make(fake, resolver, pins=stale)
+    r = ex(b, probe_token=probe(b).data["probe_token"])
+    assert outcome(r) == "unknown" and r.data["reason"] in ("pin_store_unverified", "pin_changed_concurrently") and len(fake.posts()) == 1
+
+
+def test_the_first_write_is_atomic_when_another_process_records_the_attempt_in_between(fake, resolver):
+    class Racy(DurableMem):
+        raced = False
+
+        def get(self, key):
+            r = super().get(key)
+            if r is None and not self.raced:
+                self.raced = True                                         # a second process records ITS attempt right after our check
+                with self._lock:
+                    self._d[key] = {"sent_at": 1.0, "sig_hash": "x" * 32, "charge_id": "ch_TEST123"}
+            return r
+    pins = Racy()
+    r = ex(make(fake, resolver, pins=pins))
+    assert not r.ok and outcome(r) == "unknown" and fake.posts() == []
+    assert pins.get(KEY)["sig_hash"] == "x" * 32                          # the other attempt's record was not overwritten
+
+
+def test_a_retry_replaces_the_pin_only_if_it_is_unchanged(fake, resolver):
+    fake.script.append(("timeout_before",))
+    pins = DurableMem()
+    ex(make(fake, resolver, pins=pins))
+    fresh = make(fake, resolver, pins=pins)
+    token = probe(fresh).data["probe_token"]
+    pins.replace_if = lambda *a, **k: False                               # the record changed under us
+    r = ex(fresh, probe_token=token)
+    assert outcome(r) == "unknown" and r.data["reason"] == "pin_changed_concurrently" and len(fake.posts()) == 1
+
+
+def test_the_store_primitives_are_atomic(tmp_path):
+    for store in (DurableMem(), SqlitePinStore(str(tmp_path / "p.db"))):
+        assert store.put_if_absent("k", {"a": 1}) is True and store.put_if_absent("k", {"a": 2}) is False and store.get("k") == {"a": 1}
+        assert store.replace_if("k", {"a": 9}, {"a": 3}) is False and store.replace_if("k", {"a": 1}, {"a": 3}) is True and store.get("k") == {"a": 3}
+        assert store.replace_if("missing", {"a": 1}, {"a": 3}) is False and store.get("missing") is None
+
+
+def test_exactly_one_of_many_concurrent_first_writes_wins(tmp_path):
+    path = str(tmp_path / "p.db")
+    SqlitePinStore(path)
+    wins, gate = [], threading.Barrier(12)
+
+    def go(i):
+        s = SqlitePinStore(path)
+        gate.wait()
+        wins.append(s.put_if_absent("k", {"n": i}))
+    ts = [threading.Thread(target=go, args=(i,)) for i in range(12)]
+    [t.start() for t in ts]; [t.join() for t in ts]
+    assert wins.count(True) == 1 and wins.count(False) == 11
+
+
+@pytest.mark.parametrize("profile", [None, "", "  ", "development", "production", "prod", "staging?", "testing", "tes", "0"])
+def test_an_unset_or_non_test_profile_counts_as_production_for_the_ephemeral_flag(fake, resolver, monkeypatch, profile):
+    if profile is None:
+        monkeypatch.delenv("AGENTIC_OS_PROFILE", raising=False)
+    else:
+        monkeypatch.setenv("AGENTIC_OS_PROFILE", profile)
+    assert stripe_module._running_in_production() is True
+    with pytest.raises(ValueError):
+        StripeAdapter(transport=fake, resolver=resolver, ephemeral_pins_for_tests=True)
+
+
+@pytest.mark.parametrize("profile", ["test", " TEST ", "Test"])
+def test_only_an_explicit_test_profile_allows_the_ephemeral_flag(fake, resolver, monkeypatch, profile):
+    monkeypatch.setenv("AGENTIC_OS_PROFILE", profile)
+    assert stripe_module._running_in_production() is False
+    StripeAdapter(transport=fake, resolver=resolver, ephemeral_pins_for_tests=True)
+
+
+# -- round 3 survivors of the mutation list: a refund found in the list is held to the request on every field ---------------
+def _seeded(fake, sig, charge_id="ch_TEST123", amount=400, reason=None):
+    fake.refunds.append({"id": "re_SEED0001", "object": "refund", "amount": amount, "charge": charge_id, "currency": "usd", "status": "succeeded",
+                         "reason": reason, "payment_intent": "pi_TEST789",
+                         "metadata": {"agentic_idempotency_key": KEY, "agentic_request_sig": sig}})
+
+
+def test_a_refund_in_the_list_with_another_signature_is_not_this_request(fake, resolver):
+    _seeded(fake, request_signature("ch_TEST123", 500, "usd", False), amount=400)          # the key, but the signature of ANOTHER amount
+    r = ex(make(fake, resolver))
+    assert not r.ok and outcome(r) == "not_applied" and r.data["reason"] == "idempotency_key_reuse" and fake.posts() == []
+
+
+def test_a_refund_in_the_list_that_belongs_to_another_charge_is_not_this_request(fake, resolver):
+    _other_charge(fake)
+    _seeded(fake, request_signature("ch_TEST123", 400, "usd", False), charge_id="ch_OTHER1")      # the right signature, the wrong charge
+
+    class IgnoresFilter:
+        def request(self, method, url, **kw):
+            return fake.request(method, url.replace("charge=ch_TEST123", "charge=ch_OTHER1"), **kw)
+    a = StripeAdapter(transport=IgnoresFilter(), resolver=resolver, credential_ref="stripe:key", ephemeral_pins_for_tests=True)
+    r = ex(a)
+    assert r.data["reason"] == "idempotency_key_reuse" and fake.posts() == []
+    p = probe(a)
+    assert p.data["verdict"] == "inconclusive" and p.data["reason"] == "key_reused_for_different_request"
+
+
+def test_a_refund_in_the_list_for_this_request_completes_the_key(fake, resolver):
+    _seeded(fake, request_signature("ch_TEST123", 400, "usd", False))
+    pins = DurableMem()
+    r = ex(make(fake, resolver, pins=pins))
+    assert r.ok and r.data["replayed"] is True and fake.posts() == []
+    assert pins.get(KEY)["state"] == "completed" and pins.get(KEY)["refund_id"] == "re_SEED0001"
+    assert ex(make(fake, resolver, pins=pins), amount=500).data["reason"] == "idempotency_key_reuse"
+
+
+def test_a_durable_store_without_a_conditional_replace_is_refused(fake, resolver):
+    class NoReplace(_Unmarked):
+        replace_if = None
+    a = StripeAdapter(transport=fake, resolver=resolver, credential_ref="stripe:key", pin_store=NoReplace(durable=True))
+    assert ex(a).data["reason"] == "pin_store_not_durable" and fake.calls == []
